@@ -62,14 +62,15 @@ constexpr ParamRange kParamRanges[] = {
     {"tc_grip_scale", 0.1, 3.0},        {"tc_grip_corner", 0.1, 3.0},       {"beta_cut", 0.0, 1.0},
     {"beta_cut_full", 0.0, 1.0},        {"tc_slip", 0.0, 1.0},              {"tc_kp", 0.0, 100.0},
     {"tc_ki", 0.0, 500.0},              {"upshift_rpm", 1000.0, 10000.0},   {"downshift_margin", 0.0, 8000.0},
-    {"downshift_margin_corner", 0.0, 8000.0}, {"shift_cooldown", 0.0, 5.0}, {"control_rate_hz", 10.0, 1000.0},
+    {"downshift_margin_corner", 0.0, 8000.0}, {"shift_cooldown", 0.0, 5.0}, {"shift_lookahead", 0.0, 0.5},
+    {"control_rate_hz", 10.0, 1000.0},
     {"sim_out_timeout_s", 0.01, 2.0},
 };
 
 // Read only once in the constructor: a live change would be silently ignored, so it is rejected.
 bool IsStartupOnlyParameter(const std::string &name) {
   return name == "control_rate_hz" || name == "racing_line_file" || name == "inner_track_file" ||
-         name == "outer_track_file" || name == "use_csv_speed" || name.rfind("vehicle.", 0) == 0;
+         name == "outer_track_file" || name == "use_csv_speed" || name == "ilc_init_file" || name.rfind("vehicle.", 0) == 0;
 }
 
 bool CommandIsFinite(const Command &c) {
@@ -156,6 +157,7 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
   declare_parameter<double>("downshift_margin", d.downshift_margin);
   declare_parameter<double>("downshift_margin_corner", d.downshift_margin_corner);
   declare_parameter<double>("shift_cooldown", d.shift_cooldown);
+  declare_parameter<double>("shift_lookahead", d.shift_lookahead);
 
   declare_parameter<bool>("debug_log", false);
   control_rate_hz_ = declare_parameter<double>("control_rate_hz", 100.0);
@@ -268,6 +270,30 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
 
   ReadParameters();
   controller_.LoadTrack(x, y, v);
+
+  // v4.4.2: optional ILC start-up profile (per-bin speed multipliers learned on the best lap of a previous run,
+  // written by mpc_tuning/replay). Rejected if it was made for a different racing line (length / bin count).
+  const std::string ilc_param = declare_parameter<std::string>("ilc_init_file", "");
+  if (!ilc_param.empty()) {
+    const std::string ilc_file = ExpandHome(ilc_param);
+    std::vector<double> ilc0;
+    double ilc_len = 0.0;
+    if (!LoadIlcInitFile(ilc_file, ilc0, ilc_len)) {
+      RCLCPP_WARN(get_logger(), "ILC init file '%s' not readable: starting from ILC = 1.0", ilc_file.c_str());
+    } else if (std::isfinite(ilc_len) && std::abs(ilc_len - controller_.track_length()) > 0.5) {
+      RCLCPP_WARN(get_logger(), "ILC init file '%s' made for a %.1f m line, current line is %.1f m: ignored",
+                  ilc_file.c_str(), ilc_len, controller_.track_length());
+    } else if (!controller_.SetIlcInit(ilc0)) {
+      RCLCPP_WARN(get_logger(), "ILC init file '%s': %zu bins, controller expects %zu: ignored",
+                  ilc_file.c_str(), ilc0.size(), controller_.ilc_scale().size());
+    } else {
+      double mean = 0.0;
+      for (double sc : controller_.ilc_scale()) mean += sc;
+      mean /= static_cast<double>(controller_.ilc_scale().size());
+      RCLCPP_INFO(get_logger(), "ILC start-up profile loaded from '%s' (%zu bins, mean scale %.4f)",
+                  ilc_file.c_str(), controller_.ilc_scale().size(), mean);
+    }
+  }
 
   // Inner/outer track borders for exact MPC corridor constraints (row 0 = S, row 1 = X, row 2 = Y).
   // Not fatal (the car can still drive), but a failure is reported loudly: the corridor falls back to +-5 m.
@@ -445,6 +471,7 @@ void ControlNode::ReadParameters() {
   p.downshift_margin        = get_parameter("downshift_margin").as_double();
   p.downshift_margin_corner = get_parameter("downshift_margin_corner").as_double();
   p.shift_cooldown          = get_parameter("shift_cooldown").as_double();
+  p.shift_lookahead         = get_parameter("shift_lookahead").as_double();
 
   debug_log_         = get_parameter("debug_log").as_bool();
   sim_out_timeout_s_ = get_parameter("sim_out_timeout_s").as_double();

@@ -2,11 +2,14 @@
   base_software_control:
     ros__parameters:
       # Optimised racing line, 3 rows: X, Y, V  (comma separated)
-      racing_line_file: "$HOME/sim_challenge/traj_db/optimal.csv"
+      racing_line_file: "$HOME/sim_challenge/traj_db/traj_filo2.csv"
       # Track borders for MPC corridor constraints (row 0 = S, row 1 = X, row 2 = Y)
       inner_track_file: "$HOME/sim_challenge/trajectory_db/track_lines/inner_track_line.csv"
       outer_track_file: "$HOME/sim_challenge/trajectory_db/track_lines/outer_track_line.csv"
-      use_csv_speed: false
+      use_csv_speed: true
+      # v4.4.2: ILC start-up profile (per-sector speed multipliers of the best lap, made by mpc_tuning/replay).
+      # Must match the racing line above (checked on track length): "" = start from ILC 1.0
+      ilc_init_file: "$HOME/sim_challenge/traj_db/ilc_init_traj_filo2.csv"
 
       # NODE
       control_rate_hz: 100.0          # [Hz] Main loop rate
@@ -19,7 +22,7 @@
         h_cog: 0.358                  # [m] CoG height
         track_f: 1.6059               # [m] Front track width
         track_r: 1.5105               # [m] Rear track width
-        Iz: 1326.3                    # [kg m^2] Yaw moment of inertia (identified from telemetry)
+        Iz: 1326.0                    # [kg m^2] Yaw moment of inertia (identified from telemetry)
         CdA: 1.194                    # [m^2]
         ClfA: 2.038                   # [m^2] Yas Marina front aero
         ClrA: 1.736                   # [m^2] Yas Marina rear aero

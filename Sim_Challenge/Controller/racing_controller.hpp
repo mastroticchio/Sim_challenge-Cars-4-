@@ -97,7 +97,8 @@ struct ControllerParams {
   double tc_ki            = 10.0;
 
   // Smart gearshift
-  double upshift_rpm             = 7850.0;
+  double upshift_rpm             = 7975.0;  // [rpm] target rpm at which the gear change COMPLETES (limiter 8000)
+  double shift_lookahead         = 0.20;    // [s]   upshift prediction horizon = measured sim shift latency (~208 ms)
   double downshift_margin        = 450.0;
   double downshift_margin_corner = 1100.0;
   double shift_cooldown          = 0.35;
@@ -201,6 +202,13 @@ class RacingController {
   const Diagnostics& diag() const { return diag_; }
   const std::vector<double>& profile() const { return v_prof_; }
   double track_length() const { return length_; }
+  const std::vector<double>& accel_profile() const { return a_prof_; }
+  /// Current ILC per-bin speed multipliers (20 m bins along the racing line).
+  const std::vector<double>& ilc_scale() const { return ilc_scale_; }
+  /// v4.4.2: initial ILC multipliers (e.g. learned on the best lap of a previous run). Call after LoadTrack(),
+  /// at start-up: rebuilds the speed profile synchronously and becomes the baseline restored by ResetStates().
+  /// Returns false (nothing changed) if the size does not match the track bins or a value is not finite.
+  bool SetIlcInit(const std::vector<double>& scale);
   std::uint32_t profile_version() const { return profile_version_; }
 
  private:
@@ -232,6 +240,7 @@ class RacingController {
   // Iterative Learning Control (ILC) state across laps (20 m bins)
   static constexpr double kIlcBinLen = 20.0;
   std::vector<double> ilc_scale_;
+  std::vector<double> ilc_init_;  // v4.4.2: start-up / reset baseline (empty = all 1.0)
   std::vector<double> ilc_max_ar_, ilc_max_af_, ilc_max_ey_, ilc_max_sbf_;
   std::vector<std::uint8_t> ilc_offtrack_, ilc_visited_;
   int ilc_lap_count_ = 0;

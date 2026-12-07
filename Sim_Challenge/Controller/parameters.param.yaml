@@ -4,8 +4,8 @@
       # All of these can be changed live:  ros2 param set /polimove/base_software_control <name> <value>
 
       # SPEED PROFILE (coupled two-axle Pacejka + trail-braking rear-load stability)
-      grip_scale: 0.90              # [-]    fraction of true identified axle Pacejka limit
-      brake_grip_scale: 0.95        # [-]    braking grip fraction (adaptive bias + rate-damped 4-wheel ABS)
+      grip_scale: 0.795             # [-]    fraction of true identified axle Pacejka limit
+      brake_grip_scale: 0.928       # [-]    braking grip fraction (adaptive bias + rate-damped 4-wheel ABS)
       traction_scale: 0.98          # [-]    rear traction grip fraction used by the speed profile
       v_max: 88.0                   # [m/s]  absolute speed cap
 
@@ -17,11 +17,11 @@
 
       # LATERAL NONLINEAR RTI-MPC (25-step 1.0s horizon + 45ms Smith predictor + ADMM QP)
       use_mpc: true                 # [-]     true = Nonlinear RTI-MPC, false = fallback PID
-      mpc_w_ey: 20.0                # [1/m^2] lateral path error weight
-      mpc_w_course: 32.0            # [1/rad^2] course-angle error (e_psi + vy/vx) weight
-      mpc_w_yaw: 3.0                # [s^2/rad^2] yaw-rate tracking weight
-      mpc_w_du: 45.0                # [1/rad^2] steering rate smoothness weight
-      mpc_alpha_r_limit: 0.088      # [rad]   ~5.0 deg max rear slip constraint (Pacejka peaks at 6.06 deg)
+      mpc_w_ey: 5.18                # [1/m^2] lateral path error weight
+      mpc_w_course: 14.58           # [1/rad^2] course-angle error (e_psi + vy/vx) weight
+      mpc_w_yaw: 20.0               # [s^2/rad^2] yaw-rate tracking weight
+      mpc_w_du: 61.0                # [1/rad^2] steering rate smoothness weight
+      mpc_alpha_r_limit: 0.0945     # [rad]   ~5.4 deg max rear slip constraint (Pacejka peaks at 6.06 deg)
       mpc_alpha_f_limit: 0.155      # [rad]   ~8.9 deg max front slip constraint (prevents slow-corner plowing)
       mpc_border_margin: 1.05       # [m]     CoG clearance from white lines (0.803m half-track + 0.25m buffer)
       steer_delay_s: 0.052          # [s]     46 ms actuator delay + ~6 ms ROS transport latency
@@ -74,7 +74,8 @@
       tc_ki: 10.0
 
       # SMART GEARSHIFT
-      upshift_rpm: 7850.0           # [rpm]
+      upshift_rpm: 7975.0           # [rpm]  rpm at which the upshift COMPLETES (limiter 8000)
+      shift_lookahead: 0.20         # [s]    upshift prediction = measured sim shift latency (~208 ms)
       downshift_margin: 450.0       # [rpm]
       downshift_margin_corner: 1100.0 # [rpm]
       shift_cooldown: 0.35          # [s]

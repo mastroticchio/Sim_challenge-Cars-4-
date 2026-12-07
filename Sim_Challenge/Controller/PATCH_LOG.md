@@ -4,6 +4,59 @@ Registro cronologico e incrementale di tutte le patch, correzioni e migliorie ap
 
 ---
 
+## v4.4.2 — 2026-12-07 (ILC iniziale dal giro migliore + cambio predittivo)
+
+**Motivazione**: run del 07/12 (`run_20261207_180849`, `traj_filo2`, pesi CMA v4.4.1 con `grip_scale = 0.795`, verificato col replay): 12 giri senza testacoda, tempi da 108.1 a **105.89 s** (miglior giro), RMS 4 Hz sterzo 1.0–1.7 mrad, |β| max 3.6°. L'ILC impiega 11 giri a portare il profilo a regime → ogni avvio riparte da ILC = 1.0 e perde ~2 s/giro nei primi giri. Richiesta: profilo v/a del giro migliore come default all'accensione; cambio più reattivo.
+
+### Modifiche implementate
+- **ILC iniziale da file** (`racing_controller.hpp/.cpp`, `control_node.cpp`, `datatypes.hpp`, `constants.param.yaml`):
+  - Nuovo parametro di avvio `ilc_init_file` (read-only, come `racing_line_file`): moltiplicatori ILC per settore (20 m) caricati dopo `LoadTrack()` con `SetIlcInit()` → profilo v/a ricostruito in modo sincrono all'avvio. Il file viene **rifiutato** (warning, ILC = 1.0) se illeggibile, se la lunghezza della racing line differisce di oltre 0.5 m (`# track_length=` nell'header) o se il numero di settori non coincide.
+  - `ResetStates()` riporta l'ILC alla baseline caricata (non più a 1.0). L'ILC continua ad apprendere sopra la baseline.
+  - Nuovi getter `ilc_scale()`, `accel_profile()`; helper `LoadIlcInitFile()` in `datatypes.hpp`.
+  - File generato: `traj_db/ilc_init_traj_filo2.csv` = stato ILC #11, attivo per tutto il giro migliore (105.89 s), media 1.1172 (min 1.062, max 1.120 = `ilc_max_scale`). Profilo v/a corrispondente in `traj_db/ilc_init_traj_filo2_profile_va.csv` (tempo teorico 105.48 s, identico a quello stampato dal nodo all'avvio).
+  - Strumento `mpc_tuning/replay/` (`export_log.py` + `replay_ilc.cpp`): rigioca un log del simulatore a 100 Hz nel controllore vero e ricostruisce lo stato ILC di ogni giro. Fedeltà sul log del 07/12: errore RMS sterzo 2.8 mrad, pedale 0.011 (con `grip_scale 0.915` l'errore pedale sale a 0.19 → la run è stata fatta con 0.795).
+- **Cambio predittivo** (`racing_controller.cpp` `SelectGear`, nuovo parametro `shift_lookahead`):
+  - Log: latenza di cambiata misurata 208 ms (costante, salita e scalata); durante la latenza il simulatore **mantiene la coppia piena** nella marcia vecchia (ax invariato), nessun taglio. La mappa motore è piatta sopra 5500 rpm → la marcia bassa dà sempre più spinta fino al limitatore: la cambiata ottima termina appena sotto 8000 rpm. Con anticipo fisso 0.06 s e soglia 7850 rpm, 1ª–3ª toccavano il limitatore per 40–130 ms per cambiata (0.64 s/giro totali, ax −1 m/s²), 4ª–6ª cambiavano a ~7930 rpm.
+  - Ora `rpm_pred = rpm + rpm_dot · shift_lookahead` con `shift_lookahead = 0.20 s` e `upshift_rpm = 7975` (rpm a fine cambiata).
+
+### Validazione testbed (`traj_filo2`, `REAL_GEARBOX=1` = cambio come nel sim reale, 4 scenari di pianta, 6 giri)
+| Caso | Giri 1 → 6 (nominale) | Testacoda |
+|---|---|---|
+| v4.4.1 (cambio vecchio) | 110.97, 107.77, 107.42, 107.10, 106.78, 106.48 | 0/4 |
+| + cambio predittivo | 110.97, 107.77, 107.42, 107.08, 106.77, 106.47 | 0/4 |
+| + ILC iniziale | 108.42, **105.54**, 105.52, 105.51, 105.51, 105.51 | 0/4 |
+- Il testbed riproduce la progressione reale (reale 108.1 → 107.7 → 107.2 → 106.9 s).
+- Guadagno del cambio predittivo: ~0.01–0.02 s/giro (il cambio non è il collo di bottiglia, vedi sotto). ILC iniziale: max|α_r| 4.3–4.9° (vs 3.9–4.1°) nei primi giri, nessun testacoda anche con grip posteriore −3%.
+- **Analisi rettilinei**: 13.6 s/giro con pedale < 0.98 in 5ª–6ª, ma a pedale pieno l'accelerazione misurata coincide con il modello (`AxDriveMax`): il limite è il **profilo di velocità**, che in 5ª chiede 2.1–2.7 m/s² contro ~3.1 disponibili (riduzione `drv_share` da curvatura residua). Il tetto del CSV non incide (testbed con `use_csv_speed = false`: stessi tempi). Non modificato: proposta separata.
+- **needs sim validation**: primo giro più veloce già dall'uscita box (profilo a regime con freni/gomme fredde).
+- Nota: `grip_scale` in `parameters.param.yaml` è 0.795 (modificato dall'utente dopo la v4.4.1), coerente con la run e con il file ILC.
+- Backup: `~/sim_challenge/backups/control/control_backup_pre_v446_20261207`.
+- Pulizia workspace: backup spostati in `~/sim_challenge/backups/control/` (fuori dal workspace colcon), rimossi il build/install duplicato in `~/sim_challenge`, i file `:Zone.Identifier`, `.lnk` e `parameters.param.yaml.bak` (spostato nei backup); build pulita da zero.
+
+---
+
+## v4.4.1 — 2026-12-07 (Tuning parametri MPC con CMA-ES)
+
+**Motivazione**: il set manuale `mpc_w_ey=5, mpc_w_course=8, mpc_w_du=90, grip_scale=0.795` (1'47" in pista) riduce l'oscillazione a 4 Hz ma nel testbed con pianta identificata (`Iz≈780`, `σf≈0.58 m`) si gira nello scenario `Iz_basso`. Ottimizzati i pesi con `mpc_tuning/tune_mpc.py` (CMA-ES, 30 generazioni, 4 scenari di pianta, 5 giri, `traj_filo3`, `use_csv_speed=true`). **Solo parametri: nessuna modifica al codice.**
+
+### Modifiche (`param/parameters.param.yaml`)
+| Parametro | Prima (yaml) | Set 1'47" (live) | Nuovo |
+|---|---|---|---|
+| `mpc_w_ey` | 20.0 | 5 | **5.18** |
+| `mpc_w_course` | 32.0 | 8 | **14.58** |
+| `mpc_w_yaw` | 3.0 | 3 | **20.0** (limite superiore dell'intervallo di ricerca) |
+| `mpc_w_du` | 45.0 | 90 | **61.0** |
+| `grip_scale` | 0.790 | 0.795 | **0.915** |
+| `brake_grip_scale` | 0.95 | 0.95 | **0.928** |
+| `mpc_alpha_r_limit` | 0.088 | 0.088 | **0.0945** |
+
+### Risultati testbed (validazione 6 giri, giri 2–6)
+- Nominale 105.41 s, Iz_basso 105.41 s, Iz_alto 105.46 s, grip −3% 105.67 s; **0 testacoda**, 0 tocchi linea bianca, max|e_y| ≤ 0.47 m, max|α_r| ≤ 5.0°, RMS 4 Hz 4.6–6.9 mrad (v4.4 default: 14.6 mrad e testacoda; set 1'47": 108.8 s).
+- **needs sim validation**: `grip_scale 0.915` è aggressivo; se il simulatore ha meno grip del testbed, riportarlo a ~0.85.
+- Backup yaml precedente: `mpc_tuning/parameters.param.yaml.pre_cma`.
+
+---
+
 ## v4.4 — 2026-12-06 (Code Review Hardening)
 
 **Motivazione**: chiudere le criticità emerse dalla code review indipendente (4 reviewer: `racing_controller`, `lateral_mpc`, `control_node`, `executor/build`). Ogni finding è stato verificato sul codice prima di intervenire; quelli non confermati sono elencati in fondo come falsi positivi / rinviati. Priorità: robustezza (NaN/Inf, staleness, data race, eccezioni), poi build, poi le correzioni che toccano la dinamica (minime, continue, marcate **needs sim validation**).

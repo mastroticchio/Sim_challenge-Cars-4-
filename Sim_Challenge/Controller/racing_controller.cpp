@@ -303,9 +303,15 @@ void RacingController::ResetStates() {
   if (!ilc_scale_.empty()) {
     // v4.4: the active profile was built with the learned scale; resetting ilc_scale_ alone left v_prof_
     // up to 12% faster than the new ILC baseline. Rebuild (asynchronously) when the scale was non-trivial.
-    const bool learned = std::any_of(ilc_scale_.begin(), ilc_scale_.end(),
-                                     [](double v) { return std::abs(v - 1.0) > 1e-9; });
-    std::fill(ilc_scale_.begin(), ilc_scale_.end(), 1.0);
+    // v4.4.2: reset to the start-up baseline (ilc_init_, e.g. the best lap of a previous run), not to 1.0.
+    const bool use_init = (ilc_init_.size() == ilc_scale_.size());
+    bool changed = false;
+    for (std::size_t b = 0; b < ilc_scale_.size(); ++b) {
+      const double base = use_init ? ilc_init_[b] : 1.0;
+      changed = changed || std::abs(ilc_scale_[b] - base) > 1e-9;
+      ilc_scale_[b] = base;
+    }
+    const bool learned = changed;
     ResetIlcLapStats();
     if (learned) RequestProfileRebuild();
   }
@@ -391,6 +397,7 @@ void RacingController::LoadTrack(const std::vector<double>& x, const std::vector
   // Initialize ILC per-sector speed multipliers (20 m bins)
   const std::size_t n_ilc = std::max<std::size_t>(10, static_cast<std::size_t>(std::lround(length_ / kIlcBinLen)));
   ilc_scale_.assign(n_ilc, 1.0);
+  ilc_init_.clear();
   ilc_snap_buf_.assign(n_ilc, 1.0);
   ilc_next_buf_.assign(n_ilc, 1.0);
   ResetIlcLapStats();
@@ -521,6 +528,17 @@ void RacingController::ComputeProfileBuffers(const ControllerParams& p, const Ve
   }
 }
 
+bool RacingController::SetIlcInit(const std::vector<double>& scale) {
+  if (scale.empty() || scale.size() != ilc_scale_.size()) return false;
+  for (double v : scale) if (!std::isfinite(v)) return false;
+  ilc_init_.resize(scale.size());
+  for (std::size_t b = 0; b < scale.size(); ++b) ilc_init_[b] = std::clamp(scale[b], 0.85, params.ilc_max_scale);
+  ilc_scale_ = ilc_init_;
+  ResetIlcLapStats();
+  BuildSpeedProfile();
+  return true;
+}
+
 void RacingController::BuildSpeedProfile() {
   if (profile_worker_.joinable()) {
     profile_worker_.join();
@@ -610,7 +628,12 @@ int RacingController::SelectGear(const VehicleState& st, double dt, bool braking
   if (gear_cmd_ < 1) gear_cmd_ = fb;
   if (fb != gear_cmd_ || since_shift_ < params.shift_cooldown) return gear_cmd_;
 
-  const double rpm_pred = st.engine_rpm + std::max(rpm_dot_filt_, 0.0) * 0.06;
+  // v4.4.2: predict over the real shift latency (sim keeps full torque in the old gear for ~208 ms, then
+  // engages): command the upshift so the change completes at upshift_rpm, just below the 8000 rpm limiter.
+  // The engine map is flat above 5500 rpm, so the lower gear always gives more wheel force up to the limiter:
+  // shifting earlier loses thrust, shifting later hits the limiter (measured ax drop ~1 m/s^2 in 1st-3rd).
+  // Was a fixed 0.06 s look-ahead with 7850 rpm: 1st-3rd hit the limiter for 40-130 ms per shift.
+  const double rpm_pred = st.engine_rpm + std::max(rpm_dot_filt_, 0.0) * params.shift_lookahead;
   if (rpm_pred > params.upshift_rpm && st.engine_rpm > 7350.0 && gear_cmd_ < 6) {
     since_shift_ = 0.0;
     return ++gear_cmd_;
