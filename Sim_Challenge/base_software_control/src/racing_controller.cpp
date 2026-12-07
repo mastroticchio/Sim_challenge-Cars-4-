@@ -1039,8 +1039,7 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
 
   // ---- 4) LONGITUDINAL: bias-free speed tracking + online rear-slip safety governor
   const bool reverse_hold = (vx < -0.5);
-  bool drive_saturated = false;
-  bool brake_saturated = false;
+  bool brake_saturated = false;  // v4.4.5 (LON-3): brake-side anti-windup only, see PATCH_LOG
 
   const double v_ref = Interp(v_prof_, s);
   const double s_ff = s + std::max(vx, 1.0) * params.lon_preview_time;
@@ -1119,18 +1118,16 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     const double ay_tc = std::max(std::abs(ay_filt_), std::abs(st.ay));
     const double Fz0r = veh.m * veh.g * veh.a / veh.L;
     const double ax_drv_cap = std::max(AxDriveMax(params, veh, vx), 0.0);
-    double a_lt = std::clamp(st.ax, 0.0, ax_drv_cap);
-    double F_x_max = 0.0;
-    for (int lt_it = 0; lt_it < 2; ++lt_it) {
-      const double Fzr = Fz0r + 0.5 * veh.rho * veh.ClrA * vx * vx + veh.m * a_lt * veh.h / veh.L;
-      const double mur = std::max(veh.dr0 + veh.dr1 * (Fzr - Fz0r) / Fz0r, 0.70);
-      const double corner_blend = std::clamp((ay_tc - 4.0) / 10.0, 0.0, 1.0);
-      const double tc_env = params.tc_grip_scale + corner_blend * (params.tc_grip_corner - params.tc_grip_scale);
-      const double F_tot = tc_env * mur * Fzr;
-      const double Fy_r = veh.m * ay_tc * veh.a / veh.L;
-      F_x_max = std::sqrt(std::max(F_tot * F_tot - Fy_r * Fy_r, 0.0));
-      a_lt = std::clamp((F_x_max - veh.c2 * vx * vx) / veh.m, 0.0, ax_drv_cap);
-    }
+    // Rear load transfer from the demanded a_cmd (v4.4.3 formula, kept): tc_grip_scale / tc_grip_corner were
+    // calibrated with it; the self-consistent fixed-point variant (audit LON-7) cost 0.06 s/lap untuned.
+    const double a_lt = std::clamp(a_cmd, 0.0, ax_drv_cap);
+    const double Fzr = Fz0r + 0.5 * veh.rho * veh.ClrA * vx * vx + veh.m * a_lt * veh.h / veh.L;
+    const double mur = std::max(veh.dr0 + veh.dr1 * (Fzr - Fz0r) / Fz0r, 0.70);
+    const double corner_blend = std::clamp((ay_tc - 4.0) / 10.0, 0.0, 1.0);
+    const double tc_env = params.tc_grip_scale + corner_blend * (params.tc_grip_corner - params.tc_grip_scale);
+    const double F_tot = tc_env * mur * Fzr;
+    const double Fy_r = veh.m * ay_tc * veh.a / veh.L;
+    double F_x_max = std::sqrt(std::max(F_tot * F_tot - Fy_r * Fy_r, 0.0));
 
     // Proactive rear slip-angle governor: relaxed start at 4.5 deg (MPC already bounds alpha_r <= 5.0 deg)
     const double ar_scale = std::clamp(1.0 - (ar_abs - 0.078) / 0.030, 0.0, 1.0);
@@ -1166,16 +1163,12 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
       tc_int_ = std::max(0.0, tc_int_ - 4.0 * dt);
     }
 
-    const double F_des_pre = F_des;
     F_des = std::min(F_des, F_x_max);
     const double rpm = std::max(st.engine_rpm, 900.0);
     cmd.pedal = std::clamp(PedalForTorque(F_des * veh.Rw / G, rpm), 0.0, 1.0);
     // v4.4: ESP differential braking active -> no throttle (contract: never throttle and brake together;
     // was pedal * (1 - esp_bar / 15) with up to 15 bar of ESP brake on the outer front wheel).
     if (esp_wheel >= 0 && esp_bar > 0.0) cmd.pedal = 0.0;
-    if (F_des_pre > F_x_max + 1.0 || cmd.pedal >= 0.999 || (esp_wheel >= 0 && esp_bar > 0.0)) {
-      drive_saturated = true;
-    }
   } else {
     if (dt > 0.0) tc_int_ = std::max(0.0, tc_int_ - 5.0 * dt);
     cmd.pedal = 0.0;
@@ -1331,7 +1324,9 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   if (dt > 0.0 && !reverse_hold) {
     const double a_hi = AxDriveMax(params, veh, vx) + 2.0;
     const double a_lo = -AxBrakeMax(params, veh, vx) - 2.0;
-    const bool allow_up = (!drive_saturated) && (a_cmd < a_hi);
+    // Drive side keeps the v4.4.3 condition: inhibiting it on pedal/TC saturation cost 0.19 s/lap on the
+    // identified testbed (the bounded +2 m/s^2 exit bias is validated on track: 18 laps, 0 spins).
+    const bool allow_up = (a_cmd < a_hi);
     const bool allow_down = (!brake_saturated) && (a_cmd > a_lo);
     if ((e_v >= 0.0 && allow_up) || (e_v < 0.0 && allow_down)) {
       int_lon_ += e_v * dt;

@@ -34,7 +34,7 @@ struct MpcConfig {
   double w_d2u            = 20.0;   // [1/rad^2] steering jerk smoothness weight
 
   // Safety constraints (enforced along the entire horizon via quadratic-penalty ADMM)
-  double alpha_r_limit    = 0.0945;  // [rad] ~5.0 deg rear slip bound (Pacejka peak is at 6.06 deg!)
+  double alpha_r_limit    = 0.0945; // [rad] ~5.4 deg rear slip bound (Pacejka peak is at 6.06 deg!)
   double alpha_f_limit    = 0.155;  // [rad] ~8.9 deg front slip bound (prevents 18 deg understeer plowing!)
   double border_margin    = 1.05;   // [m] half-track (0.803m) + 0.25m safety buffer from white lines
   double p_alpha_slack    = 8000.0; // [-] quadratic penalty weight on rear slip bound

@@ -4,6 +4,56 @@ Registro cronologico e incrementale di tutte le patch, correzioni e migliorie ap
 
 ---
 
+## v4.4.5 — 2026-12-07 (Revisione dei fix v4.4.4 con A/B sul testbed: ripristinati LON-3 lato trazione e LON-7)
+
+**In pista**: secondo giro **1:45.42** (prova dell'utente su `traj_filo5` con ILC iniziale; nessun log registrato), contro 1:45.41 della v4.4.3: nessuna regressione.
+
+**Motivazione**: la v4.4.4 (sotto) applicava tutti i fix scritti da Gemini per le 26 criticità (`MPC-1..6`, `PROF-1..5`, `LON-1..9`, `ROS-1..6`, file `Critical Issues Report.md`). Ogni fix è stato rivisto sul codice e valutato con un A/B sul testbed con la pianta identificata: `traj_filo5`, `REAL_GEARBOX`, 4 scenari (nom / Iz 700 / Iz 900 / grip post. −3%), con ILC iniziale (6 giri) e con ILC da 1.0 (8 giri).
+
+**Risultato dell'A/B sulla v4.4.4**: stabilità invariata (0 testacoda, 0 contatti con la linea bianca, 4 Hz 1.2–1.4 mrad), ma **+0.23 s/giro** con ILC iniziale (105.22 → 105.45 s nello scenario nominale) e +0.13 s con ILC da 1.0. La bisezione attribuisce la perdita a due fix:
+- **LON-3, lato trazione** (integrale bloccato a pedale ≥ 0.999 o con taglio TC/ESP): **−0.19 s/giro**. Metà viene dal pedale, metà dal TC.
+- **LON-7** (carico posteriore nel TC calcolato a punto fisso invece che da `a_cmd`): **−0.06 s/giro**.
+- I fix MPC-1..6 non cambiano il tempo sul giro. MPC-3 porta le iterazioni ADMM da ~33 a ~56 per passo; il tempo per passo resta sotto 1 ms in media.
+
+### Adottati
+- **MPC-1**: la box `alpha_f` resta dentro il tubo raggiungibile con i limiti di velocità sterzo, quindi niente QP infeasible e niente vincolo anti-sottosterzo saltato a grandi slip. `u_bar` viene proiettato sui limiti di rate tra un passo RTI e l'altro.
+- **MPC-2**: warm-start ADMM. La riga `N+0` (sterzo assoluto `u_0`) ora parte da `u_1` precedente invece che dall'incremento `Δu_1`.
+- **MPC-3**: il residuo duale ADMM è quello KKT, `‖ρ·Cᵀ·Δz‖∞ < 5e-3`.
+- **MPC-4**: `w_em_hold_` decade anche in `low_speed_mode_`.
+- **MPC-5**: clamp `dt_hist_` a [1e-4, 0.15] s e coda di ritardo non coperta integrata con `u_hist_[0]`. A 100 Hz `du_max_0` non cambia.
+- **MPC-6**: con `dt_ctrl ≤ 1e-4` viene restituito il comando precedente, senza passi di sterzo a tempo nullo.
+- **PROF-1**: lo step-up ILC richiede che entrambi i bin siano stati visitati.
+- **PROF-2**: `LoadTrackBorders` scrive su buffer temporanei, fa una ricerca globale di fallback e rifiuta i bordi se la distanza supera 50 m, se ci sono valori non finiti o se la larghezza è < 2 m. Bordi reali: larghezza minima 10.7 m, caricati regolarmente.
+- **PROF-3**: wrap di `s` in [0, L), limite |x|, |y| < 1e9 e indice dei bin ILC protetto.
+- **PROF-4**: `LoadTrack` usa `kNominalDs` e non modifica lo stato se la validazione fallisce.
+- **PROF-5 / ROS-2**: `LoadIlcInitFile` analizza i token con `strtod` e rifiuta NaN, Inf o testo. Header `racing_line=` e `track_length=` **obbligatori**.
+- **LON-1**: flag `has_front_wheels` / `has_rear_wheels`, così una ruota bloccata (ω = 0) non spegne più ABS e `bias_adapt_`.
+- **LON-2**: blocco delle scalate anche su rpm calcolati da `vx` e resync di `gear_cmd_` se la marcia non entra entro 0.6 s.
+- **LON-3, solo lato frenata**: l'integrale non cresce in frenata quando ABS o tetti idraulici/di attrito saturano.
+- **LON-4**: tetti idraulici dentro `Ff_cap`/`Fr_max`, così la forza tagliata passa all'altro asse. Il bias non si sposta indietro se il posteriore è vicino a `brake_rear_max`, e c'è protezione da bloccaggio posteriore nella banda ay 5–8 m/s².
+- **LON-5**: con `vx < −0.5` niente gas, marcia 1 e freno simmetrico al 25%.
+- **LON-6**: `rw_f_est_` filtrato fin dal primo campione, con clamp ±8% su `Rw_f`.
+- **LON-8**: reset su riavvio simulazione prima di `SanitizeInput`. `ResetStates` azzera anche `last_valid_*`, `last_pedal_cmd_` e le stime dei raggi ruota.
+- **LON-9**: pressioni freno accoppiate per asse e ≥ 0. `brake_eff_` non si aggiorna nei passi con `ax` o pressioni sostituiti.
+- **ROS-1**: i default C++ (`ControllerParams`, `MpcConfig`, `VehicleModel`) coincidono con i valori YAML.
+- **ROS-3**: log "Speed profile rebuilt" corretto, e i parametri vengono applicati anche prima del primo `/sim_out`.
+- **ROS-4**: contatore di sequenza `/sim_out` per i messaggi con `stamp == 0`.
+- **ROS-5**: range più stretti (`brake_front_max ≥ 5`, `upshift_rpm ≤ 8000`, `sim_out_timeout_s ≥ 0.02`) e controlli incrociati (`beta_cut < beta_cut_full`, timeout ≥ 1.5 periodi, target di scalata ≥ 1500 rpm). Vincoli fisici `vehicle.*` all'avvio.
+- **ROS-6**: nome di default del nodo `base_software_control` (col launch non cambia niente), pub/sub creati dopo le validazioni, `#include` mancanti, dipendenze in `package.xml`, rimosso il blocco `CAR_NAME` da `CMakeLists.txt`.
+
+### Non adottati (e perché)
+- **LON-3, lato trazione**: resta la condizione v4.4.3. Il bias d'uscita è limitato a +2 m/s² (`lon_int_limit`) e validato in pista (18 giri, 0 testacoda). Bloccarlo costa 0.19 s/giro senza vantaggi misurabili di stabilità.
+- **LON-7**: resta il carico posteriore calcolato da `a_cmd`. `tc_grip_scale` / `tc_grip_corner` sono stati tarati con questa formula; cambiarla senza ritarare costa 0.06 s/giro. Da rivalutare insieme a un ritaratura del TC.
+
+### Validazione
+- Build `colcon --symlink-install` nel container: OK. Compilazione `-Wall -Wextra -Wpedantic`: 0 warning.
+- Testbed (filo5, ILC iniziale, cambio reale): nom **105.222**, Iz700 **105.222**, Iz900 **105.218**, grip −3% **105.382** s, identici alla v4.4.3. 0 testacoda, 0 contatti, 4 Hz 1.15–1.31 mrad. Con ILC da 1.0: 106.03 / 106.03 / 106.04 / 106.54 s, identici alla v4.4.3.
+- Avvio del nodo: ILC filo5 caricato (media 1.1187), bordi 10561/10561 punti, profilo stimato 104.87 s.
+- Non testati dal vivo: i nuovi controlli di `ros2 param set` (la validazione iniziale all'avvio passa).
+- Script A/B e varianti di bisezione in `mpc_tuning/ab_v444/`. Backup della v4.4.3 in `backups/control/control_backup_pre_v444_20261207`.
+
+---
+
 ## v4.4.4 — 2026-12-07 (Audit Multi-Agente Neon & Fix Criticità Logiche)
 
 **Motivazione**: revisione completa della logica di controllo tramite 4 auditor specializzati (`MPC-1..6`, `PROF-1..5`, `LON-1..9`, `ROS-1..6`) su tutti i moduli principali di `base_software_control`, raccolta in `Critical Issues Report.md` e risolta preservando il tuning validato CMA-ES `v4.4.3`.

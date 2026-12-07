@@ -482,3 +482,19 @@ Eseguita su copia isolata di `Sim_challenge-Cars-4-\Sim_Challenge\base_software_
    - `izb` (`Iz=700, sf=0.50, sr=0.05`): giri `[108.288, 105.470, 105.454, 105.460, 105.456, 105.462]` s — **`spins=0`**, **`touch=0`**, `max_ey=0.299 m`, `max_ar=4.249°`, `rms4hz=1.241 mrad`.
    - `izh` (`Iz=900, sf=0.70, sr=0.20`): giri `[108.292, 105.460, 105.462, 105.464, 105.466, 105.456]` s — **`spins=0`**, **`touch=0`**, `max_ey=0.309 m`, `max_ar=4.589°`, `rms4hz=1.168 mrad`.
    - `g97` (`rear_grip=0.97`): giri `[108.510, 105.638, 105.626, 105.632, 105.624, 105.636]` s — **`spins=0`**, **`touch=0`**, `max_ey=0.351 m`, `max_ar=5.047°`, `rms4hz=1.366 mrad`.
+
+---
+
+## 6. Revisione dei fix e A/B sul testbed (`v4.4.5`)
+
+Ogni fix della v4.4.4 è stato confrontato con la v4.4.3 sul testbed con la pianta identificata: `traj_filo5`, `REAL_GEARBOX`, 4 scenari, con ILC iniziale e con ILC da 1.0. La v4.4.4 è altrettanto stabile (0 testacoda, 0 contatti), ma **più lenta di 0.23 s/giro** (105.22 → 105.45 s nello scenario nominale con ILC iniziale). Testando un fix alla volta:
+
+| Fix | Effetto sul giro | Decisione v4.4.5 |
+|---|---|---|
+| `LON-3` lato trazione (integrale bloccato a pedale ≥ 0.999 / con taglio TC / ESP) | **−0.19 s** | **Ripristinata la condizione v4.4.3.** Il bias d'uscita è limitato a +2 m/s² (`lon_int_limit`) e validato in pista (18 giri, 0 testacoda). |
+| `LON-3` lato frenata (integrale bloccato con ABS o tetti di frenata saturi) | 0 | Adottato |
+| `LON-7` (carico posteriore TC calcolato a punto fisso) | **−0.06 s** | **Ripristinata la formula v4.4.3** (`a_cmd`): `tc_grip_scale` / `tc_grip_corner` sono tarati su di essa. Da rivalutare con una ritaratura del TC. |
+| `MPC-1..6` | 0 (ADMM ~33 → ~56 iterazioni, < 1 ms/passo) | Adottati |
+| Tutti gli altri (`PROF-*`, `LON-1,2,4,5,6,8,9`, `ROS-*`) | 0 | Adottati |
+
+**v4.4.5 sul testbed (ILC iniziale)**: 105.222 / 105.222 / 105.218 / 105.382 s (nom / Iz700 / Iz900 / grip −3%), identici alla v4.4.3, 0 testacoda. **In pista**: secondo giro **1:45.42**. Dettagli in `PATCH_LOG.md` (v4.4.5).
