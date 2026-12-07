@@ -12,7 +12,6 @@ N = size(Y_inner,2);
 Reference_OLD = readmatrix("reference_line.csv");
 V_Mean_OLD = mean(Reference_OLD(3,:));
 
-% Forziamo le coordinate originali ad essere rigorosamente vettori colonna (N x 1)
 Xc = Xc(:);
 Yc = Yc(:);
 
