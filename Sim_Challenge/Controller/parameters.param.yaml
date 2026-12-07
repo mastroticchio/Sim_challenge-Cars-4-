@@ -3,39 +3,83 @@
     ros__parameters:
       # All of these can be changed live:  ros2 param set /polimove/base_software_control <name> <value>
 
-      # SPEED PROFILE
-      grip_scale: 0.700          # [-]    fraction of the identified tyre grip used by the speed profile (rebuilds the profile)
-      v_max: 80.0               # [m/s]  absolute speed cap
+      # SPEED PROFILE (coupled two-axle Pacejka + trail-braking rear-load stability)
+      grip_scale: 0.90              # [-]    fraction of true identified axle Pacejka limit
+      brake_grip_scale: 0.95        # [-]    braking grip fraction (adaptive bias + rate-damped 4-wheel ABS)
+      traction_scale: 0.98          # [-]    rear traction grip fraction used by the speed profile
+      v_max: 88.0                   # [m/s]  absolute speed cap
 
-      # LATERAL  (curvature feedforward + PID on the lateral error)
-      lat_omega: 2.534            # [rad/s] bandwidth of the lateral-error dynamics
-      lat_zeta: 1.072             # [-]     damping of the lateral-error dynamics
-      lat_ki: 0.117              # [1/s^3] integral gain on the lateral error
-      lat_int_limit: 0.02       # [rad]   max steering from the integral term
-      steer_limit: 0.32         # [rad]   the simulator saturates the wheel angle at ~0.321 rad
-      preview_time: 0.091        # [s]     actuator delay compensation
-      ff_lead_time: 0.027        # [s]     curvature feedforward read ahead
+      # ITERATIVE LEARNING CONTROL (ILC): adapts per-sector speed profile lap-by-lap from real margins
+      ilc_enable: true              # [-]    enable lap-to-lap speed learning
+      ilc_step_up: 0.022            # [-]    max speed increase per lap in safe bins (+2.2%)
+      ilc_step_down: 0.045          # [-]    speed backoff per lap in bins exceeding slip/ey/border limits
+      ilc_max_scale: 1.12           # [-]    upper cap on learned per-sector speed multiplier
 
-      # LONGITUDINAL  (profile feedforward + PI on speed -> force -> inverse engine map / brakes)
-      lon_kp: 1.774               # [1/s]
-      lon_ki: 0.3               # [1/s^2]
-      lon_int_limit: 1.5        # [m/s^2]
-      lon_preview_time: 0.25    # [s]
-      brake_bias_front: 0.62    # [-]
-      traction_scale: 0.600      # [-]   rear grip given to traction (traction control)
-      abs_scale: 0.85           # [-]   tyre grip given to braking (anti-lock margin)
-      beta_cut: 0.08            # [rad] sideslip above which the throttle is cut
-      tc_slip: 0.078             # [-]   rear wheel slip above which the drive force is reduced
-      brake_front_max: 90.0     # [bar] per wheel
-      brake_rear_max: 50.0      # [bar] per wheel
+      # LATERAL NONLINEAR RTI-MPC (25-step 1.0s horizon + 45ms Smith predictor + ADMM QP)
+      use_mpc: true                 # [-]     true = Nonlinear RTI-MPC, false = fallback PID
+      mpc_w_ey: 20.0                # [1/m^2] lateral path error weight
+      mpc_w_course: 32.0            # [1/rad^2] course-angle error (e_psi + vy/vx) weight
+      mpc_w_yaw: 3.0                # [s^2/rad^2] yaw-rate tracking weight
+      mpc_w_du: 45.0                # [1/rad^2] steering rate smoothness weight
+      mpc_alpha_r_limit: 0.088      # [rad]   ~5.0 deg max rear slip constraint (Pacejka peaks at 6.06 deg)
+      mpc_alpha_f_limit: 0.155      # [rad]   ~8.9 deg max front slip constraint (prevents slow-corner plowing)
+      mpc_border_margin: 1.05       # [m]     CoG clearance from white lines (0.803m half-track + 0.25m buffer)
+      steer_delay_s: 0.052          # [s]     46 ms actuator delay + ~6 ms ROS transport latency
 
-      # GEARSHIFT
-      upshift_rpm: 7800.0       # [rpm]
-      downshift_margin: 400.0   # [rpm] downshift when the lower gear would stay below 8000 - margin
-      shift_cooldown: 0.4       # [s]
+      # FALLBACK PID & ACTUATOR SATURATION
+      lat_omega: 2.60               # [rad/s]
+      lat_omega_high: 2.10          # [rad/s]
+      lat_zeta: 1.05                # [-]
+      lat_ki: 0.10                  # [1/s^3]
+      lat_int_limit: 0.02           # [rad]
+      steer_limit: 0.32             # [rad]   physical road-wheel angle saturation
+      preview_time: 0.09            # [s]
+      ff_lead_time: 0.03            # [s]
 
-      # GAIN SET: false = our PIDs, true = PIDs of fdt_macchina.slx (team mate), same feedforward,
-      # profile, traction control, ABS and gearshift.  Can be switched live.
-      use_friend_gains: false
+      # ESP BACKUP: OUTER-FRONT DIFFERENTIAL BRAKING ON EXTREME OVERSTEER
+      esp_enable: true
+      esp_beta_thresh: 0.080        # [rad]   ~4.6 deg backup threshold
+      esp_yaw_thresh: 0.22          # [rad/s]
+      esp_gain_beta: 240.0          # [bar/rad]
+      esp_gain_yaw: 30.0            # [bar/(rad/s)]
+      esp_max_bar: 45.0             # [bar]
 
-      debug_log: false          # print a status line every 20 cycles
+      # LONGITUDINAL TRACKING
+      lon_kp: 2.20                  # [1/s]
+      lon_ki: 0.40                  # [1/s^2]
+      lon_int_limit: 2.00           # [m/s^2]
+      lon_preview_time: 0.09        # [s]     actuator-lag preview for a_ff only
+
+      # BRAKING: SLIP-ADAPTIVE DYNAMIC BRAKE BIAS + REAR SLIP GUARD + 4-WHEEL RATE-DAMPED ABS
+      dynamic_brake_bias: true
+      brake_bias_front: 0.62
+      brake_rear_margin: 0.88
+      brake_ay_preview: 0.08        # [s]
+      abs_scale: 0.98
+      abs_enable: true
+      abs_slip_target: 0.10
+      abs_kp: 9.0
+      abs_ki: 16.0
+      abs_kd: 0.04                  # [s]   clamped slip-rate damping to catch rapid front lockups
+      brake_front_max: 90.0         # [bar]
+      brake_rear_max: 50.0          # [bar]
+
+      # TRACTION CONTROL & REAR SLIP-ANGLE GOVERNOR
+      tc_grip_scale: 1.08           # [-]   straight-line rear grip envelope
+      tc_grip_corner: 0.94          # [-]   high-ay cornering rear grip envelope (relaxed: MPC guards alpha_r)
+      beta_cut: 0.065               # [rad]
+      beta_cut_full: 0.135          # [rad]
+      tc_slip: 0.085                # [-]
+      tc_kp: 6.0
+      tc_ki: 10.0
+
+      # SMART GEARSHIFT
+      upshift_rpm: 7850.0           # [rpm]
+      downshift_margin: 450.0       # [rpm]
+      downshift_margin_corner: 1100.0 # [rpm]
+      shift_cooldown: 0.35          # [s]
+
+      # NODE SAFETY
+      sim_out_timeout_s: 0.10       # [s]   /sim_out older (or stamp frozen) longer than this -> failsafe command
+
+      debug_log: false

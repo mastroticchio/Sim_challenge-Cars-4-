@@ -1,0 +1,169 @@
+# Controller Patch & Release Log (`base_software_control`)
+
+Registro cronologico e incrementale di tutte le patch, correzioni e migliorie applicate al controllore autonomo per **SimChallenge 2026 (Yas Marina)**. Da aggiornare ad ogni modifica del pacchetto `control/`.
+
+---
+
+## v4.4 — 2026-12-06 (Code Review Hardening)
+
+**Motivazione**: chiudere le criticità emerse dalla code review indipendente (4 reviewer: `racing_controller`, `lateral_mpc`, `control_node`, `executor/build`). Ogni finding è stato verificato sul codice prima di intervenire; quelli non confermati sono elencati in fondo come falsi positivi / rinviati. Priorità: robustezza (NaN/Inf, staleness, data race, eccezioni), poi build, poi le correzioni che toccano la dinamica (minime, continue, marcate **needs sim validation**).
+
+### Modifiche implementate
+- **Guard NaN/Inf completo su `Step()` + comando di sicurezza** (`racing_controller.hpp/.cpp`):
+  - Nuovo `SanitizeInput()`: campi critici (`x, y, heading, vx, vy, yaw_rate`, + plausibilità `|v| < 150 m/s`, `|r| < 20 rad/s`) non validi → `SafeCommand()`; campi non critici sostituiti senza contaminare gli stati: `ax → 0`, `ay → vx·r`, `steer_angle` → ultimo comando valido con `has_steer_angle = false` (dead-reckoning MPC), `engine_rpm` → ultimo valido, ruota NaN → ruota gemella dello stesso asse (entrambe NaN → 0 = sensore assente, bypass ABS/TC), pressioni NaN → 0, `t_sim` NaN → fallback geometrico, marcia fuori `1..6` → ultima marcia valida (fix L5: niente più `G = 8.69` di 1ª durante la cambiata).
+  - Nuovo `SafeCommand()` (pubblico): **mantiene l'ultimo sterzo valido**, pedale `0`, frenata moderata a ripartizione anteriore (`25%` dei limiti `brake_front_max/brake_rear_max` sopra `5 m/s` ≈ `22.5/12.5 bar` ≈ `0.5 g`, `10%` sotto). Sostituisce il vecchio "sterzo 0 / pedale 0 / freni 0" a 70 m/s.
+  - Nuovo `FinalizeCommand()`: guard finale su tutte le uscite (NaN/Inf → `RecoverFromFault()` + `SafeCommand()`), clamp di range, invariante "mai gas e freno insieme"; `ScrubInternalStates()` resetta ogni stato persistente non finito (`int_lon_`, `tc_int_`, `abs_int_`, `rpm_dot_filt_`, `brake_eff_`, `rw_*_est_`, ...), così un NaN non resta mai latched.
+  - `PedalForTorque(NaN)` ora restituisce `0` (prima restituiva `1.0` = gas pieno). `WrapAngle` in forma chiusa (`std::remainder`, Inf → 0: i `while` non terminavano mai su Inf). `Interp`/`Wrap` protetti da `s` non finito e traccia vuota; `Step()` prima di `LoadTrack` → `SafeCommand()` (prima `% 0`).
+  - `Diagnostics::fault_count` (contatore cumulativo dei fault gestiti).
+- **MPC: protezione NaN interna, recovery e coerenza vincoli** (`lateral_mpc.hpp/.cpp`):
+  - Guard su tutti gli ingressi `MpcInputState` e su `dt`; ingresso non valido → sterzo mantenuto senza toccare lo stato. Fault numerico (rollout, `ff`, LLT, ADMM, warm-start) → `ResetToSteer(u_hold)` (reset completo ma history/piano re-inizializzati sull'ultimo comando valido, nessun gradino) e `MpcResult::fault = true`.
+  - Controllo `llt.info() == Eigen::Success` prima della risoluzione ADMM; `MpcResult::qp_converged` esposto; warm-start scartato se il duale diverge (`|y|∞ > 1e6`).
+  - Comando finale proiettato sulla riga rigida di rate `k = 0` (`u_prev ± du_max_0`): un'iterata ADMM non convergente non può più violarla.
+  - `u_bar[0]` del warm-start limitato alla stessa finestra di rate della riga `k = 0` (prima `± 0.136`, finestra rigida `± 0.051` → trust region e rate row potevano essere disgiunte, L1).
+  - Storico ritardo portato da `16` a **`64`** coppie `(u, dt)` (a 500 Hz venivano compensati solo `32 ms` dei `52 ms`; a 100 Hz comportamento identico). Accoppiamento `(u, dt)` corretto: il comando più recente viene ri-associato all'intervallo appena trascorso (L7). Dead-reckoning dello sterzo guidato dal comando emesso `td` fa (`DelayedCommand`), non dalla voce più vecchia dello storico (L5, ora raggiungibile quando la misura sterzo è invalida); `delta_meas` saturato a `±2·steer_max`.
+  - Nessuno shift del warm-start ADMM quando `dt ≤ 1e-4` (doppio shift, L8). Rimosso codice morto `sin_max_f/r`.
+- **Data race parametri / rebuild profilo** (`racing_controller.hpp/.cpp`, `control_node.cpp`):
+  - Il worker asincrono lavora su **snapshot** di `ControllerParams`, `VehicleModel` e scala ILC (`params_snap_`, `veh_snap_`, `ilc_snap_buf_`, scritti solo a worker fermo); `AyMax/AxBrakeMax/AxBrakeTrailMax/AxDriveMax/EngineTorque/PedalForTorque` resi statici con parametri espliciti.
+  - Richieste di rebuild con worker occupato **accodate** (`rebuild_pending_`, lanciate da `Step()` appena il worker è libero) invece di essere perse (L1); eccezioni nel worker catturate (niente `std::terminate`), fallimento di `std::thread` non lascia più `profile_busy_` bloccato a `true`. `LoadTrack` fa `join` del worker prima di riscrivere la traccia.
+  - Buffer ILC preallocati (`ilc_next_buf_`, `ilc_snap_buf_`): nessuna allocazione nel thread di controllo al giro (resta solo la creazione del `std::thread`, una volta per giro).
+  - Cambio live di `grip_scale/brake_grip_scale/traction_scale/v_max/ilc_enable/ilc_max_scale/brake_front_max/brake_rear_max` → **rebuild asincrono** (`RequestProfileRebuild()`), non più `BuildSpeedProfile()` sincrono da ~14 ms dentro il timer; log del tempo stimato quando il nuovo profilo diventa attivo (`profile_version()`). `ilc_max_scale` abbassato è rispettato subito nel profilo.
+- **Nodo ROS 2** (`control_node.hpp/.cpp`, `control_executor.cpp`, `parameters.param.yaml`):
+  - **Failsafe staleness `/sim_out`**: nessun messaggio o stamp congelato per più di `sim_out_timeout_s` (nuovo parametro, default `0.10 s`) → pubblica `SafeCommand()` senza chiamare `Step()`, `ERROR` all'ingresso + `WARN` throttled, `WARN` all'uscita dal failsafe.
+  - Stamp duplicato (timer più veloce di `/sim_out`) → ripubblica l'ultimo comando senza rieseguire `Step()`.
+  - Parametri: `add_on_set_parameters_callback` con **validazione** (finiti + range per ogni double live, p.es. `steer_limit ∈ [0.01, 1]`, `ilc_max_scale ≥ 0.85`, `brake_*_max ≥ 0`, `mpc_alpha_r_limit > 0`, `control_rate_hz ∈ [10, 1000]`), parametri di sola lettura all'avvio (`control_rate_hz`, file, `use_csv_speed`, `vehicle.*`) rifiutati a runtime; la configurazione iniziale è validata con le stesse regole. `add_post_set_parameters_callback` → flag `params_dirty_`: i ~70 `get_parameter()` (anche `debug_log`) vengono eseguiti **solo quando un parametro cambia**, non più a ogni tick.
+  - Validazione `vehicle.*` (massa, passi, raggi, `K_brake`, Pacejka > 0 e finiti, `gear_ratios` > 0) e `control_rate_hz` nel costruttore; timer creato con `rclcpp::Duration::from_seconds`.
+  - `gear_data` NaN/fuori range non passa più per `std::lround` (UB) → marcia invalida gestita dal controllore. Guard finale `isfinite` anche nel nodo prima di pubblicare.
+  - Caricamento file: `ReadRow` (`datatypes.hpp`) ignora celle vuote/CRLF e lancia `std::runtime_error` con colonna e testo della cella (prima `std::invalid_argument` non catturata da `std::stod`); `LoadCsvRows` riporta file/riga mancante. Racing line non valida → errore **fatale chiaro**; `main()` cattura le eccezioni del costruttore → `RCLCPP_FATAL` + exit code `1` (prima `std::terminate`). `racing_line_file` ha default vuoto con messaggio esplicito.
+  - Bordi pista: `LoadTrackBorders()` ora restituisce `bool` (dati NaN/corti/incoerenti rifiutati); qualunque fallimento → **`RCLCPP_ERROR` esplicito** ("TRACK BORDERS NOT LOADED ... protezione track-limit DEGRADATA"), niente più falso "Track borders loaded".
+- **Build** (`CMakeLists.txt`, `package.xml`):
+  - Rimossa la registrazione component morta (`PLUGIN "polimove::control::ControlNode"` inesistente, mai registrata con `RCLCPP_COMPONENTS_REGISTER_NODE`) e la dipendenza `rclcpp_components`; l'eseguibile usato dal launch resta `control_exe`.
+  - `control_exe` creato con `ament_auto_add_executable` e linkato alla libreria (i sorgenti non sono più compilati due volte).
+  - Rimosso `-O3` forzato; `CMAKE_BUILD_TYPE` di default `Release` se non specificato (`-O3 -DNDEBUG`, asserzioni Eigen disattivate nell'hot path). `find_package(Threads)` + link `Threads::Threads`; Eigen come include di sistema.
+  - `package.xml`: aggiunto `<depend>eigen</depend>`, rimossi `rosidl_default_generators/runtime` e `member_of_group rosidl_interface_packages` (il pacchetto non definisce interfacce); descrizione aggiornata.
+  - Install di `param/` e `launch/` con esclusione di `*.bak` e `*:Zone.Identifier`; eliminati i file `*:Zone.Identifier` (metadati Windows) da `include/control/` e `launch/` (copie presenti nel backup).
+- **Correzioni che toccano dinamica/taratura — needs sim validation** (minime, continue, comportamento nominale preservato):
+  - **[needs sim validation] Continuità modello di frenata** (`AxBrakeTrailMax`): rimosso lo switch netto a `κ = 1e-4` tra modello rettilineo (`1.18×`) e trail (`1.00×`, `0.85` posteriore); ora blend sul carico laterale `w = clamp(v²κ / 4, 0, 1)` tra `AxBrakeMax` e il modello trail originale. Curve reali (`ay ≥ 4 m/s²`) invariate; quasi-rettilinei con rumore di curvatura tornano al modello rettilineo (intento v4.3).
+  - **[needs sim validation] Rate-limit nello Jacobiano MPC**: linearizzazione secante della saturazione di rate (`σ = min(1, rate_max·τ / |u−δ|)`, floor `0.2`) su `Ac(4,4)`/`Bc(4)`. Guadagno invariato per slew `< 1.45 rad/s` medi per step (guida nominale), ridotto solo negli slew aggressivi.
+  - **[needs sim validation] Emergency countersteer, fase di decadimento**: target `u_em = −1.8·α_r + (1 − c_em)·u_ff` con `c_em` che va da `1` (`|α_r| ≥ 7.45°`, legge originale identica) a `0` (`|α_r| ≤ 4.9°`); il piano decade verso lo stesso target (non più verso `0`); comando miscelato limitato a `2×` la velocità dell'attuatore (l'attuatore satura comunque a `1×`).
+  - **[needs sim validation] Isteresi legge cinematica**: ingresso `< 7.0 m/s`, uscita `> 8.0 m/s` (prima switch secco a `7.5`), comando cinematico limitato a `3.4 rad/s`.
+  - **[needs sim validation] Slip anteriore con geometria di sterzo**: velocità di riferimento ruota anteriore `(vx ∓ t_f r/2)·cos δ + (vy + a r)·sin δ` (prima `vx` del corpo, bias `+2–5` punti di slip a `δ = 0.2–0.32 rad`) → ABS anteriore, `sf_live`, `bias_adapt_`, ILC `sbf`.
+  - **[needs sim validation] ESP senza gas**: con frenata differenziale ESP attiva il pedale è `0` (prima `pedal·(1 − esp_bar/15)` con fino a `15 bar` sulla ruota esterna).
+  - **[needs sim validation] Reset ILC**: su riavvio del tempo simulato (`ResetStates`), se la scala ILC appresa era ≠ 1 viene lanciato un rebuild asincrono del profilo (prima il profilo restava fino a `+12%` più veloce della nuova base ILC).
+  - **[needs sim validation] Localizzazione**: se il punto migliore nella finestra locale dista `> 15 m` (stallo del nodo / teletrasporto) si rifà la ricerca globale (prima aggancio al bordo finestra).
+  - Primo campione `rw_r_est_` filtrato (parte già dal valore verificato `0.3095 m`) invece di essere copiato grezzo.
+
+### Finding respinti / non modificati (con motivazione)
+- **Path `$HOME/sim_challenge/...` in `constants.param.yaml` (executor/build CRITICAL #1, control_node M5 terzo punto)**: falso positivo. Il nodo gira nel container ADE dove `$HOME/sim_challenge` = `/home/mbb/adehome/sim_challenge` (i log di build mostrano `/home/mbb/sim_challenge/build`). Path invariati; migliorata solo la gestione degli errori di caricamento (vedi sopra).
+- **Brake/pressioni bar vs Pa (control_node L3)**: non verificabile dal codice; comando in bar e osservatore `brake_eff_` in Pa sono coerenti con i dati reali usati in v3–v4.3 (`sbf90`, `brake_eff`). Nessuna modifica.
+- **Step nel callback di `/sim_out` invece del timer (control_node M6, executor #5)**: cambio architetturale che altera la latenza su cui è tarato `steer_delay_s = 0.052` (include ~6 ms di latenza ROS). Applicato solo lo skip degli stamp duplicati.
+- **Callback group / mutex ridondanti con `SingleThreadedExecutor` (control_node L1)**: non è un bug; lasciati (innocui, pronti per un executor multi-thread).
+- **Clamp `brake_eff_ ∈ [0.85, 2.0]` (racing_controller L6, prima parte)**: scelta di taratura (protegge da sovra-pressione su campioni spuri; l'ABS limita comunque), non modificata.
+- **`veh.Rw` vs `rw_r_est_` nel pedale/AxDriveMax (L7)**: incoerenza dello `0.45%`, trascurabile e parte della taratura attuale.
+- **Soglie ILC hard-coded non legate a `mpc_alpha_r_limit`/`mpc_border_margin` (L8, prima parte)**: taratura validata sul simulatore; non modificate (corretto solo il rebuild su `ilc_enable`/`ilc_max_scale`).
+- **FF non lineare senza `comb_scale` e con Pacejka vera vs `kCmono` (MPC L2)**, **picco di `Fy` oltre `0.159 rad` con floor `0.25·C` nello Jacobiano (L3)**, **CN 2 sub-step vs RK2 4 sub-step (L4)**, **`pred_alpha_r_max` dell'iterata precedente (L9)**: modificano il guadagno/la taratura nominale del loop laterale o del governor; rinviati a una campagna di identificazione + validazione sul simulatore.
+- **ADMM con `rho` fisso (MPC M5, prima parte)**: l'output è ora proiettato sui vincoli rigidi e il warm-start divergente viene scartato; `rho` adattivo rinviato (cambierebbe la convergenza tarata).
+- **`cfg.border_margin` inutilizzato nell'MPC (L10)**: il margine è applicato nel callback dell'orizzonte (`racing_controller.cpp`); non è un bug.
+- **Header `datatypes.hpp`: `Track`, `LateralCmd`, `LongitudinalCmd`, `VehicleConstants` inutilizzati (executor #13)**: codice morto innocuo, lasciato. `respawn=True, respawn_delay=0.5` nel launch lasciato: il restart automatico in gara è voluto; ora un errore di configurazione produce un `FATAL` leggibile invece di un abort.
+- **Nessun comando pubblicato prima del primo `/sim_out`**: invariato (stato del veicolo ignoto).
+
+### Verifica (ROS 2 non installato su questa macchina: `colcon build` non eseguibile)
+- `g++ -std=c++20 -Wall -Wextra -Wpedantic -fsyntax-only -I include -I /usr/include/eigen3 src/racing_controller.cpp src/lateral_mpc.cpp` → 0 errori / 0 warning.
+- `control_node.cpp` + `control_executor.cpp`: syntax/type check con stub minimali di `rclcpp` e `custom_msgs` (solo scratchpad, fuori dal pacchetto, macro di log con controllo formato `printf`) → 0 errori / 0 warning.
+- Harness standalone (scratchpad) `RacingController` + `LateralMpc` in anello chiuso su ovale sintetico, 200 s a 100 Hz con iniezione periodica di NaN/Inf su `ax, steer_angle, engine_rpm, wheel_*, brake_p, x, yaw_rate, t_sim, ay`, marcia `0`, heading `1e300`, rewind del tempo, rebuild asincrono, teletrasporto, NaN nell'orizzonte MPC, compilato con `-fsanitize=address,undefined`: **HARNESS PASSED, 0 failure**, 20.000 step, 197 iniezioni, 41 fault gestiti dal safe path, nessun output non finito, nessuna sovrapposizione gas/freno, nessun errore ASan/UBSan; build `-O2`: `step avg/max = 0.235 / 1.75 ms`. Confronto nominale (senza fault) con il backup pre-review sullo stesso plant sintetico: `rms e_y` `0.599 → 0.590 m` (plant cinematico semplificato: solo controllo di regressione grossolana, non validazione dinamica).
+- **Verifica completata nel container ADE (2026-12-07)**:
+  - `check_params.py`: **0 mismatch** (incluso `sim_out_timeout_s`).
+  - `colcon build --symlink-install` in `sim_challenge_container`: **`30.2 s`, 0 errori / 0 warning**.
+  - **Testbed 500 Hz (6 giri, validazione preliminare delle voci `needs sim validation`)**:
+    - Nominale (`1.00`): **0 spin**, **0 border touches**, Lap 6 = **`1'55.84''`**, `max |e_y| = 0.52 m`, `max |alpha_r| = 4.9°`, `dsteer_rms = 0.0130 rad`, `step avg/max = 0.317 / 5.890 ms`, `admm = 30.4`.
+    - Stress test (`-7%` rear grip, `0.93`): **0 spin**, **0 border touches**, Lap 3 = `1'57.83''`, `max |alpha_r|` `8.2° → 5.2°`, `max |e_y| = 0.43 m`, `step avg/max = 0.292 / 3.050 ms`.
+  - Resta solo la validazione finale su simulatore reale ROS 2 (6–8 giri) per confermare in pista le voci `needs sim validation`.
+- **Simulatore reale (`run_20261206_230956.csv`, 10 giri completi + parziale, 53.42 km, 589.541 campioni)** — analisi con le stesse metriche dell'audit (raggio posteriore `0.3109 m`, tutti i giri, peso override ricalcolato dai dati):
+  - **Miglior giro**: **`114.806 s` (`1'54.806''`, Lap 9)** — `-0.222 s` vs v4.2, `-0.404 s` vs v4.1, **`-3.394 s` vs v3**. Media giri 1–9: `115.162 s`.
+  - Progressione completa: L1 `115.546` · L2 `115.532` · L3 `115.358` · L4 `115.232` · L5 `115.182` · L6 `114.950` · L7 `114.982` · L8 `114.868` · L9 `114.806` s (monotona salvo L7, +0.03 s).
+  - **Stabilità**: **0 testacoda**, **0 campioni con anche una sola ruota fuori pista** su tutti i giri (Lap 0 incluso), **override d'emergenza mai attivato** (`w_em = 0` ricalcolato su tutti i giri, `max |alpha_r| ≤ 6.0°` per giro → anche la frenata T14/T15 resta sotto la soglia di `7.45°`), **0 inversioni a fondo corsa** (rilevatore: cambio segno di `|steer_cmd| > 0.30` entro 1.5 s).
+  - `|e_y|` mediano `1.8–2.0 cm`, p95 `7–8 cm`, max `0.62–0.85 m` (giri ≥ 1); il `1.75 m` del Lap 0 è l'offset tra griglia di partenza e punto 0 di `optimal.csv`.
+  - Frenata: `sbf90` sceso progressivamente `11.7% → 8.4%`; `sbr90 = 2.8–3.4%` (con `Rw_r = 0.3109 m`, confrontabile con v3/v4.1/v4.2: **nessun cambiamento significativo**, non va presentato come miglioramento).
+  - **Oscillazione 3–6 Hz invariata**: `steer_cmd 13.92 mrad` @ `3.91 Hz`, `steer_act 12.85 mrad`, `yaw 0.0963 rad/s` (v4.1 `13.8`, v4.2 `13.59` mrad, stesso metodo). Resta il principale limite dinamico aperto.
+  - Registrazione: 376 buchi > 4 ms (`4.72 s` totali, max `0.483 s`); le statistiche a conteggio di campioni sono approssimate.
+  - Nota: la colonna `out_s` non ha permesso di isolare la finestra `s = 4700–4790 m` (risultato `NaN`); il limite su T14/T15 è dedotto dal massimo `|alpha_r|` sull'intero giro.
+
+---
+
+## v4.3 — 2026-12-06 (Anti-Ping-Pong Recovery, T14/T15 Trail-Braking Transition & Rw_r Free-Rolling Filter Fix)
+
+**Motivazione**: risolvere i due difetti reali emersi dall'audit indipendente di v4.2 (`run_20261206_211338.csv`): (1) le 2 uscite di pista a `s = 4700–4790 m` (Lap 0 e Lap 3) accompagnate dal ping-pong `+0.32 ↔ -0.32 rad` al rientro dall'emergency countersteer; (2) il filtro di calibrazione online di `rw_r_est_` che accettava anche campioni con pedale premuto, sottostimando il raggio a `0.3055 m` rispetto al reale `0.3095 m`.
+
+### Modifiche implementate
+- **Anti-ping-pong in uscita da emergency countersteer** (`lateral_mpc.hpp`, `lateral_mpc.cpp`):
+  - Aggiunta isteresi / decadimento morbido `w_em_hold_` (`0.35 s`) sull'emergency countersteer, così `w_em` non crolla istantaneamente a `0` appena `|alpha_r|` rientra sotto `7.45°`.
+  - Durante il recupero (`w_em_hold_ > 0.02 || |alpha_r| > 4.9°`), l'errore laterale passato all'MPC è saturato a `clamp(e_y, -1.5, +1.5)`, il peso `w_ey` è attenuato di `1 / (1 + 4 * w_em_hold_)` e il vincolo corridoio rigido è rilassato se `|e_y| > 1.5 m`, permettendo un rientro in linea progressivo senza mai saturare lo sterzo sul lato opposto (`-0.32 rad`).
+- **Stabilità frenata in curva T14/T15 (`s = 4700–4790 m`)** (`racing_controller.cpp`):
+  - Ripristinato il cap dischi caldi rettilinei in `AxBrakeMax(v)` da `1.26×` a **`1.18×`** (v4.1 aveva `0.00%` track limits su tutti i giri).
+  - Anticipata la transizione da frenata rettilinea (`0.97`) a trail-braking (`0.82`) nel backward pass da `ay ∈ [4, 10] m/s²` a **`ay ∈ [2, 8] m/s²`**.
+- **Fix filtro free-rolling `rw_r_est_`** (`racing_controller.hpp`, `racing_controller.cpp`):
+  - Inizializzato `rw_r_est_` al valore free-rolling verificato **`0.3095 m`** (invece di `0.3055 m`).
+  - Aggiunta la condizione `last_pedal_cmd_ < 0.01` al filtro di calibrazione online così non calibra mai a gas premuto.
+
+### Validazione (Testbed 500 Hz, 6 giri — prima del test sul simulatore reale)
+- **Nominale (`1.00`)**: **0 spin**, **0 border touches**, Lap 6 = **`1'55.76''`**, `step avg/max = 0.206 / 4.919 ms` (`< 10 ms` garantito), `mpc avg = 0.203 ms` (`30.5` iterazioni ADMM).
+- **Stress test (`-7%` rear grip, `0.93`)**: **0 spin**, **0 border touches**, Lap 6 = `1'57.87''`, `max |alpha_r|` `8.2° → 5.1°`, `step avg/max = 0.200 / 4.082 ms`.
+- **Build ROS 2**: `check_params.py` 0 mismatch, `colcon build --symlink-install` 0 errori / 0 warning.
+
+---
+
+## v4.2 — 2026-12-06 (4 Hz Damping, Async Profile Rebuild, ADMM Warm-Start & Rw_r Calibration)
+
+**Motivazione**: risolvere i 4 limiti principali emersi dall'audit indipendente del report sulla v4.1 (`run_20261205_220139.csv`): oscillazione laterale a `3.8–4.0 Hz` sul simulatore reale, overrun della deadline di `10 ms` al passaggio sul traguardo (`BuildSpeedProfile()` ~14 ms), inversione a fondo corsa post-override al Lap 1, e bias del ~2% sullo slip di trazione dovuto al raggio ruota posteriore.
+
+### Modifiche implementate
+- **Compensazione ritardo indipendente dal periodo & fix 3.8–4.0 Hz** (`lateral_mpc.hpp`, `lateral_mpc.cpp`, `racing_controller.hpp`, `parameters.param.yaml`):
+  - Sostituito il buffer di ritardo fisso (`5 × 10 ms`) con uno storico dinamico a 16 coppie `(u, dt)` che integra esattamente `steer_delay_s` indipendentemente da `control_rate_hz`.
+  - Aggiornato `steer_delay_s` da `0.045 s` a **`0.052 s`** (`46 ms` attuatore + `~6 ms` latenza media ROS 2).
+  - Introdotto **speed-scheduled steering damping**: sopra `28 m/s`, i pesi `w_du` e `w_d2u` scalano linearmente da `1.0×` fino a `2.4×` a `73 m/s` (e il peso del primo step `k = 0` scala con `dt_mpc / dt_eff`), smorzando il modo a `3.8–4.0 Hz` ad alta velocità senza penalizzare l'agilità nelle curve lente.
+- **ADMM warm-starting inter-step, early stopping & riallineamento post-override** (`lateral_mpc.hpp`, `lateral_mpc.cpp`):
+  - Persistenza e shift dei vettori `(z_admm, y_admm)` tra campioni consecutivi con check di convergenza primale/duale (`2e-4`, max `45` iterazioni).
+  - Quando l'emergency countersteer (`w_em > 0.05`) interviene sopra `7.45°`, `u_plan_` viene riallineato con decadimento esponenziale verso `u_cmd` e il warm-start ADMM viene resettato, eliminando il rischio di saturazione sul lato opposto (`-0.32 rad`) al rientro dall'override.
+- **Rebuild asincrono del profilo velocità** (`racing_controller.hpp`, `racing_controller.cpp`):
+  - Estratto `ComputeProfileBuffers(...)` e introdotto `LaunchAsyncProfileRebuild()` su un worker `std::thread` dedicato con doppio buffer (`v_prof_next_`, `a_prof_next_`) e swap atomico `O(1)` in `Step()`, eliminando l'overrun di `~14 ms` al taglio del traguardo.
+  - Aggiunto guard `std::isfinite(...)` sugli ingressi di `Step()` (protezione NaN/Inf).
+- **Calibrazione online `Rw_r` & spinta frenata rettilinea** (`racing_controller.hpp`, `racing_controller.cpp`):
+  - Aggiunta calibrazione online del raggio ruota posteriore `rw_r_est_` (inizializzato a `0.3055 m` dai campioni free-rolling reali) usata nel calcolo di slip trazione e frenata posteriore.
+  - In `AxBrakeMax(v)`, alzato il cap dischi caldi rettilinei da `1.18×` a **`1.26×`** e resa leggermente più pronta la ripartizione adattiva sul dritto (`sf > 6.5%`, gain `0.45`, clamp `[-0.14, +0.04]`).
+- **Diagnostica estesa** (`racing_controller.hpp`, `control_node.cpp`):
+  - Aggiunti `admm_iters`, `override_w` e `rw_r_est` in `Diagnostics`, con `RCLCPP_WARN_THROTTLE` automatico su ogni evento di emergency override e log esteso in `debug_log`.
+
+### Validazione (Testbed 500 Hz + Simulatore Reale `run_20261206_211338.csv`)
+- **Testbed 500 Hz (6 giri)**:
+  - Nominale (`1.00`): **0 spin**, **0 border**, Lap 6 = `1'55.79''`, `dsteer_rms` `-14%` (`0.0131 rad`), `mpc avg` `-36%` (`0.237 ms`, `30.7` iterazioni ADMM totali).
+  - Stress test (`-7%` rear grip): **0 spin**, **0 border**, `1'57.73''`, `max |alpha_r|` `8.2° → 5.2°`.
+- **Simulatore reale (`run_20261206_211338.csv`, 9 giri / 50.09 km / 551.874 campioni)**:
+  - **Miglior giro**: **`1'55.03''`** (Lap 8, **`-0.18 s` vs v4.1**, **`-3.17 s` vs v3**!), progressione `1'55.52'' → 1'55.43'' → 1'55.32'' → 1'55.30'' → 1'55.03''`.
+  - **Stabilità**: **0 testacoda** su 50 km; 2 attivazioni dell'emergency countersteer (`[WARN] [OVERRIDE]` a `s = 4732–4782 m` nei Lap 0 e Lap 3, con brevi uscite `TL = 1.39%` e `0.83%`, poi **0.00% track limits** su tutti gli altri 7 giri e `max |e_y| = 0.54–0.79 m`, mediano `~2.0 cm`).
+  - **Frenata & bilanciamento**: `sbf90 = 10.5%`, **`sbr90 = 5.2%`** (era `3.4%` in v4.1 e `1.9%` in v3!), `ax p10 = -22.3 m/s²`, `Full gas = 41.2%`.
+  - **Spettro 3–6 Hz (`vx > 30 m/s`)**: `13.59 mrad` RMS con picco a `3.66 Hz` (quasi invariato rispetto ai `13.8 mrad` di v4.1) → conferma che il modo a ~3.7 Hz non è guidato solo da `w_du`/`T_d` e andrà investigato sul guadagno laterale `w_ey`/`w_course` o sul simulatore in una futura v4.3.
+- **Build ROS 2**: `check_params.py` 0 mismatch, `colcon build --symlink-install` 0 errori / 0 warning.
+
+---
+
+## Storico Versioni Precedenti (Sintesi)
+
+### v4.1 — 2026-12-05 (`1'55.21''` reale, 0 spin, 0.00% track limits su 6 giri)
+- Separazione margine frenata rettilinea (`0.97`, warm cap `1.18×`) vs trail-braking in curva (`0.83`).
+- Soglia blocco downshift in curva abbassata da `12.0` a `8.5 m/s²`.
+- Introdotto emergency countersteer (`|alpha_r| > 7.45°`, blend verso `-1.8 * alpha_r`).
+- Soglie lap-to-lap speed adaptation aggiornate (`|alpha_r| < 4.47°`, `|e_y| < 0.72 m`, cap `1.12`).
+- **Simulatore reale (`run_20261205_220139.csv`)**: **`1'55.21''`** (`-2.99 s` vs v3), **0 spin** (incluso Lap 0), **0.00% track limits**, `|e_y|` mediano `~2 cm` / max `0.75 m`, frenata rettilinea `-19.7 m/s²` mediana (`-1.1 s/giro`).
+
+### v4 — 2026-12-05 (`1'56.02''` reale, 1 spin al Lap 0 poi 0 spin per 6 giri)
+- Introdotta lap-to-lap speed adaptation (ILC-like, bin da `20 m`).
+- Brake bias adattivo su slip (`bias_adapt_`) + ABS con termine derivativo clampato (`abs_kd = 0.04`).
+- Trazione uscita curva rilassata + vincolo anti-sottosterzo `alpha_f_limit = 0.155 rad` nell'MPC.
+- **Simulatore reale (`run_20261205_205758.csv`)**: **`1'56.02''`** (`-2.18 s` vs v3), `|alpha_f| p95` abbattuto da `15.0° → 4.52°`, `max |e_y|` da `3.75 m → 0.65 m`, `0.00%` track limits.
+
+### v3 — 2026-12-05 (`1'58.20''` reale, 0 spin, 0.00% track limits)
+- Sostituito PID laterale con **Delay-Compensated Nonlinear RTI-MPC** (25 step / 1.0 s, Smith predictor `45 ms`, Crank-Nicolson, ADMM QP senza librerie esterne oltre Eigen3, modello `Cm = 1.32`).
+- Identificazione completa da 361.879 campioni a 500 Hz (`Iz = 1326.3 kg·m²`, Pacejka `Bf/Cf/Br/Cr`, `R²(ay) = 0.9945`, ritardo sterzo `44 ms`).
+- Speed profiler accoppiato a 2 assi + osservatore online efficacia freni carboceramici `brake_eff_`.
+
+### v1 / v2 — Baseline (2026-12-05)
+- Controllore PID laterale + profilo singolo asse (`2'04''` conservativo; 1–12 spin/giro quando spinto).
