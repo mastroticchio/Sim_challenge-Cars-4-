@@ -4,6 +4,22 @@ Registro cronologico e incrementale di tutte le patch, correzioni e migliorie ap
 
 ---
 
+## v4.4.3 — 2026-12-07 (ILC iniziale da traj_filo5, controllo nome linea, rimozione terminologia "corridor")
+
+**Motivazione**: run `run_20261207_192443` su `traj_filo5` (pesi CMA v4.4.1, `grip_scale 0.795`, v4.4.2): **18 giri, 0 testacoda**, |β| max 3.9°, tutti i giri tra **105.41 e 105.56 s** già dal 1° (miglior giro: lap 4, **1:45.408**). Il replay mostra che all'avvio il nodo aveva accettato il file ILC di `traj_filo2`: le due linee differiscono di 0.12 m in lunghezza (5212.63 vs 5212.75 m), il controllo sulla sola lunghezza non le distingue (replay con quel file: errore pedale 0.015; senza: 0.217).
+
+### Modifiche implementate
+- **ILC iniziale da `traj_filo5`**: `traj_db/ilc_init_traj_filo5.csv` = stato ILC #4, attivo per tutto il giro da 1:45.408 (media 1.1187, min 1.079, max 1.120 = cap). Profilo v/a in `traj_db/ilc_init_traj_filo5_profile_va.csv` (tempo teorico 104.87 s, stampato anche dal nodo all'avvio). `constants.param.yaml`: `ilc_init_file` → `ilc_init_traj_filo5.csv`.
+- **Controllo sul nome della racing line** (`datatypes.hpp` `LoadIlcInitFile`, `control_node.cpp`): il file ILC porta `# racing_line=<nome file>`; se diverso dal `racing_line_file` attivo il file viene rifiutato con warning (verificato: file di filo2 con linea filo5 → `ignored`, profilo 107.67 s da ILC 1.0). Aggiunto l'header anche a `ilc_init_traj_filo2.csv`. `replay_ilc` scrive l'header automaticamente (e accetta `ILC_INIT` per riprodurre l'avvio del nodo).
+- **Rimossa la terminologia "corridor"** (strada del *reference corridor* abbandonata dal team): il codice non conteneva alcuna implementazione del reference corridor; le occorrenze di "corridor" indicavano i **vincoli sui limiti pista** dell'MPC (bordi inner/outer, soft, `mpc_border_margin`), che restano **invariati**. Rinominati commenti e messaggi in "track-limit bounds/constraints" (`lateral_mpc.hpp/.cpp`, `racing_controller.hpp/.cpp`, `control_node.cpp`, `constants.param.yaml`). Nessuna modifica logica.
+
+### Validazione
+- Testbed (`traj_filo5`, `REAL_GEARBOX=1`, ILC iniziale filo5, 6 giri): nominale 108.09 → **105.22 s**, Iz 700 105.22 s, Iz 900 105.22 s, grip post. −3% 105.39–105.45 s; **0 testacoda** in tutti gli scenari.
+- Nodo: `ILC start-up profile loaded ... ilc_init_traj_filo5.csv (261 bins, mean scale 1.1187)`, `profile est lap 104.87 s`.
+- Nota: l'ILC è saturo al cap `ilc_max_scale = 1.12` in quasi tutti i settori → i giri sono piatti a 105.4–105.5 s; per scendere ancora servono `ilc_max_scale`/`grip_scale` più alti o il profilo di trazione meno conservativo (vedi v4.4.2).
+
+---
+
 ## v4.4.2 — 2026-12-07 (ILC iniziale dal giro migliore + cambio predittivo)
 
 **Motivazione**: run del 07/12 (`run_20261207_180849`, `traj_filo2`, pesi CMA v4.4.1 con `grip_scale = 0.795`, verificato col replay): 12 giri senza testacoda, tempi da 108.1 a **105.89 s** (miglior giro), RMS 4 Hz sterzo 1.0–1.7 mrad, |β| max 3.6°. L'ILC impiega 11 giri a portare il profilo a regime → ogni avvio riparte da ILC = 1.0 e perde ~2 s/giro nei primi giri. Richiesta: profilo v/a del giro migliore come default all'accensione; cambio più reattivo.

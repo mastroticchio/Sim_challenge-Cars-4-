@@ -16,7 +16,7 @@ namespace control {
  * Racing controller (v3 - Nonlinear RTI-MPC + Coupled Axle-Pacejka Architecture):
  *   1) Delay-compensated Nonlinear RTI-MPC (25-step 1.0s horizon, 45ms Smith predictor,
  *      analytical Pacejka tangent linearization, Crank-Nicolson discretization, OSQP-style ADMM
- *      enforcing rear slip-angle |alpha_r| <= alpha_r_limit and track-boundary corridor bounds).
+ *      enforcing rear slip-angle |alpha_r| <= alpha_r_limit and track-limit bounds).
  *   2) Coupled Two-Axle Pacejka Speed Profiler (uses telemetry-identified axle load sensitivity
  *      and coupled forward/rear load transfer so trail-braking never destabilizes the rear axle,
  *      with dual-scale curvature so tight hairpins are never smoothed out).
@@ -181,7 +181,7 @@ class RacingController {
   RacingController& operator=(const RacingController&) = delete;
 
   void LoadTrack(const std::vector<double>& x, const std::vector<double>& y, const std::vector<double>& v);
-  /// Returns false (borders not applied, default +-5 m corridor kept) if the border data is unusable.
+  /// Returns false (borders not applied, default +-5 m track-limit bounds kept) if the border data is unusable.
   bool LoadTrackBorders(const std::vector<double>& in_x, const std::vector<double>& in_y,
                         const std::vector<double>& out_x, const std::vector<double>& out_y);
   /// Synchronous rebuild (joins the worker; ~14 ms). Use only at start-up.

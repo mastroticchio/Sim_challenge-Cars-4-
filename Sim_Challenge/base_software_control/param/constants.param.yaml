@@ -1,0 +1,50 @@
+/polimove:
+  base_software_control:
+    ros__parameters:
+      # Optimised racing line, 3 rows: X, Y, V  (comma separated)
+      racing_line_file: "$HOME/sim_challenge/traj_db/traj_filo5.csv"
+      # Track borders for the MPC track-limit constraints (row 0 = S, row 1 = X, row 2 = Y)
+      inner_track_file: "$HOME/sim_challenge/trajectory_db/track_lines/inner_track_line.csv"
+      outer_track_file: "$HOME/sim_challenge/trajectory_db/track_lines/outer_track_line.csv"
+      use_csv_speed: true
+      # v4.4.2: ILC start-up profile (per-sector speed multipliers of the best lap, made by mpc_tuning/replay).
+      # Must match the racing line above (checked on file name and track length): "" = start from ILC 1.0
+      ilc_init_file: "$HOME/sim_challenge/traj_db/ilc_init_traj_filo5.csv"
+
+      # NODE
+      control_rate_hz: 100.0          # [Hz] Main loop rate
+
+      # VEHICLE MODEL  (Yas Marina car — nonlinear bicycle + Pacejka identified on 360k samples, R^2=0.9945)
+      vehicle:
+        mass: 720.0                   # [kg]
+        lf: 1.760                     # [m] CoG to front axle
+        lr: 1.355                     # [m] CoG to rear axle
+        h_cog: 0.358                  # [m] CoG height
+        track_f: 1.6059               # [m] Front track width
+        track_r: 1.5105               # [m] Rear track width
+        Iz: 1326.0                    # [kg m^2] Yaw moment of inertia (identified from telemetry)
+        CdA: 1.194                    # [m^2]
+        ClfA: 2.038                   # [m^2] Yas Marina front aero
+        ClrA: 1.736                   # [m^2] Yas Marina rear aero
+        wheel_radius: 0.3109          # [m] Rear driven wheel radius
+        wheel_radius_front: 0.3103    # [m] Front wheel radius (calibrated online)
+        engine_brake_torque: -30.0    # [Nm]
+        K_brake: 1.45e-4              # [Nm/Pa] Cold nominal fallback
+        K_brake_f: 1.51e-4            # [Nm/Pa] Cold nominal front brake gain (scaled online by brake_eff_)
+        K_brake_r: 1.38e-4            # [Nm/Pa] Cold nominal rear brake gain (scaled online by brake_eff_)
+        gear_ratios: [8.6894, 6.4416, 4.9733, 4.0048, 3.355, 2.9188]
+        # Axle-level Pacejka Magic Formula: mu_y = (d0 + d1*(Fz-Fz0)/Fz0) * sin(C * atan(B * alpha))
+        Bf: 13.013
+        Cf: 1.623
+        df0: 1.770
+        df1: -0.306
+        Br: 11.081
+        Cr: 1.817
+        dr0: 1.620
+        dr1: -0.242
+        # Longitudinal braking tyre envelope parameters
+        mu0_f: 1.80
+        mu1_f: -0.10
+        mu0_r: 1.66
+        mu1_r: -0.11
+        k_us: -0.000508

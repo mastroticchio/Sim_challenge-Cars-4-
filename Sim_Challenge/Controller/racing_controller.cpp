@@ -390,7 +390,7 @@ void RacingController::LoadTrack(const std::vector<double>& x, const std::vector
     kappa_[i] = acc / (2 * half_sm + 1);
   }
 
-  // Default generous corridor if LoadTrackBorders is not called
+  // Default generous +-5 m track-limit bounds if LoadTrackBorders is not called
   border_left_.assign(n, +5.0);
   border_right_.assign(n, -5.0);
 
@@ -880,7 +880,7 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   prev_beta_ = beta;
   prev_rpm_ = st.engine_rpm;
 
-  // ---- 2) LATERAL CONTROL: Nonlinear RTI-MPC with Rate-Independent Smith Predictor + Slip & Corridor Bounds
+  // ---- 2) LATERAL CONTROL: Nonlinear RTI-MPC with Rate-Independent Smith Predictor + Slip & Track-Limit Bounds
   double steer_ff = 0.0, steer_fb = 0.0, mpc_ms = 0.0, pred_ar_max = 0.0, override_w = 0.0;
   int admm_iters = 0;
   if (params.use_mpc) {

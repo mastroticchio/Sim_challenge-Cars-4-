@@ -38,7 +38,7 @@ struct MpcConfig {
   double alpha_f_limit    = 0.155;  // [rad] ~8.9 deg front slip bound (prevents 18 deg understeer plowing!)
   double border_margin    = 1.05;   // [m] half-track (0.803m) + 0.25m safety buffer from white lines
   double p_alpha_slack    = 8000.0; // [-] exact-proximal penalty weight on rear slip bound
-  double p_border_slack   = 800.0;  // [-] exact-proximal penalty weight on track-limit corridor
+  double p_border_slack   = 800.0;  // [-] exact-proximal penalty weight on the track-limit bounds
 
   int rti_iters           = 2;      // sequential nonlinear Real-Time Iterations per step
   int admm_iters          = 45;     // max ADMM iterations per QP solve (with convergence check)
@@ -61,8 +61,8 @@ struct MpcHorizonPoint {
   double kappa   = 0.0;
   double vx_ref  = 20.0;
   double ax_ref  = 0.0;
-  double ey_min  = -4.0;  // [m] right corridor bound for CoG
-  double ey_max  = +4.0;  // [m] left corridor bound for CoG
+  double ey_min  = -4.0;  // [m] right track-limit bound for CoG
+  double ey_max  = +4.0;  // [m] left track-limit bound for CoG
 };
 
 struct MpcInputState {

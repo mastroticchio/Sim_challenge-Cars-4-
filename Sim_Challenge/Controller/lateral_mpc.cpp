@@ -369,7 +369,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
   using MatN = Eigen::Matrix<double, N, N>;
   using VecN = Eigen::Matrix<double, N, 1>;
   using RowVecN = Eigen::Matrix<double, 1, N>;
-  constexpr int M = 4 * N;  // [u bounds (N), du bounds (N), alpha_r bounds (N), corridor bounds (N)]
+  constexpr int M = 4 * N;  // [u bounds (N), du bounds (N), alpha_r bounds (N), track-limit bounds (N)]
   using MatMN = Eigen::Matrix<double, M, N>;
   using VecM = Eigen::Matrix<double, M, 1>;
 
@@ -671,7 +671,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
           // Quadratic soft-penalty proximal operator for rear slip-angle bound
           z_new = (rho * v_i + cfg.p_alpha_slack * cl) / (rho + cfg.p_alpha_slack);
         } else if (i >= 3 * N) {
-          // Quadratic soft-penalty proximal operator for track-limit corridor
+          // Quadratic soft-penalty proximal operator for the track-limit bounds
           z_new = (rho * v_i + cfg.p_border_slack * cl) / (rho + cfg.p_border_slack);
         }
         z_admm(i) = z_new;

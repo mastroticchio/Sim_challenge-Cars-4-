@@ -278,8 +278,14 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
     const std::string ilc_file = ExpandHome(ilc_param);
     std::vector<double> ilc0;
     double ilc_len = 0.0;
-    if (!LoadIlcInitFile(ilc_file, ilc0, ilc_len)) {
+    std::string ilc_line;
+    const std::string line_name = racing_line_file.substr(racing_line_file.find_last_of('/') + 1);
+    if (!LoadIlcInitFile(ilc_file, ilc0, ilc_len, &ilc_line)) {
       RCLCPP_WARN(get_logger(), "ILC init file '%s' not readable: starting from ILC = 1.0", ilc_file.c_str());
+    } else if (!ilc_line.empty() && ilc_line != line_name) {
+      // v4.4.3: lines of similar length (traj_filo2 5212.6 m / traj_filo5 5212.8 m) passed the length check
+      RCLCPP_WARN(get_logger(), "ILC init file '%s' made for '%s', current racing line is '%s': ignored",
+                  ilc_file.c_str(), ilc_line.c_str(), line_name.c_str());
     } else if (std::isfinite(ilc_len) && std::abs(ilc_len - controller_.track_length()) > 0.5) {
       RCLCPP_WARN(get_logger(), "ILC init file '%s' made for a %.1f m line, current line is %.1f m: ignored",
                   ilc_file.c_str(), ilc_len, controller_.track_length());
@@ -295,8 +301,8 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
     }
   }
 
-  // Inner/outer track borders for exact MPC corridor constraints (row 0 = S, row 1 = X, row 2 = Y).
-  // Not fatal (the car can still drive), but a failure is reported loudly: the corridor falls back to +-5 m.
+  // Inner/outer track borders for the exact MPC track-limit constraints (row 0 = S, row 1 = X, row 2 = Y).
+  // Not fatal (the car can still drive), but a failure is reported loudly: the track-limit bounds fall back to +-5 m.
   const std::string inner_file = ExpandHome(declare_parameter<std::string>(
       "inner_track_file", "$HOME/sim_challenge/trajectory_db/track_lines/inner_track_line.csv"));
   const std::string outer_file = ExpandHome(declare_parameter<std::string>(
@@ -317,10 +323,10 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
     border_error = e.what();
   }
   if (border_error.empty()) {
-    RCLCPP_INFO(get_logger(), "Track borders loaded for MPC corridor (%zu / %zu pts).", n_in, n_out);
+    RCLCPP_INFO(get_logger(), "Track borders loaded for MPC track-limit constraints (%zu / %zu pts).", n_in, n_out);
   } else {
     RCLCPP_ERROR(get_logger(),
-                 "TRACK BORDERS NOT LOADED: %s. The MPC corridor falls back to +-5 m around the racing line: "
+                 "TRACK BORDERS NOT LOADED: %s. The MPC track-limit bounds fall back to +-5 m around the racing line: "
                  "track-limit protection is DEGRADED.", border_error.c_str());
   }
 

@@ -2,6 +2,7 @@
 
 // ######################### Standard Libraries ###########################
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -85,18 +86,26 @@ inline std::string ExpandHome(const std::string &t_path) {
   return std::string(home) + t_path.substr(prefix.size());
 }
 
-/// v4.4.2: ILC start-up file. Lines starting with '#' are comments; "# track_length=<m>" is parsed when present.
+/// v4.4.2: ILC start-up file. Lines starting with '#' are comments; "# track_length=<m>" and
+/// "# racing_line=<file name>" (v4.4.3) are parsed when present.
 /// The remaining numbers (comma / whitespace / newline separated) are the per-bin ILC multipliers.
 /// Returns false if the file cannot be opened or holds no finite value.
-inline bool LoadIlcInitFile(const std::string &path, std::vector<double> &scale, double &track_length) {
+inline bool LoadIlcInitFile(const std::string &path, std::vector<double> &scale, double &track_length,
+                            std::string *racing_line = nullptr) {
   scale.clear();
   track_length = std::numeric_limits<double>::quiet_NaN();
+  if (racing_line) racing_line->clear();
   std::ifstream f(path);
   if (!f.is_open()) return false;
   std::string line;
   while (std::getline(f, line)) {
     if (line.empty()) continue;
     if (line[0] == '#') {
+      const auto kr = line.find("racing_line=");
+      if (racing_line && kr != std::string::npos) {
+        *racing_line = line.substr(kr + 12);
+        while (!racing_line->empty() && std::isspace(static_cast<unsigned char>(racing_line->back()))) racing_line->pop_back();
+      }
       const auto k = line.find("track_length=");
       if (k != std::string::npos) {
         try { track_length = std::stod(line.substr(k + 13)); } catch (...) {}

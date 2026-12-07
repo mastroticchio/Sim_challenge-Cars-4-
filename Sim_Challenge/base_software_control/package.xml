@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+    <name>base_software_control</name>
+    <version>0.0.0</version>
+    <description>Autonomous racing controller (nonlinear RTI-MPC lateral + coupled longitudinal/ABS/TC) for the simulator challenge.</description>
+    <maintainer email="move.research.team@gmail.com">move</maintainer>
+    <license>Proprietary</license>
+
+    <buildtool_depend>ament_cmake_auto</buildtool_depend>
+
+    <!-- LIST OF DEPENDENCIES -->
+    <depend>rclcpp</depend>
+    <depend>custom_msgs</depend>
+    <depend>eigen</depend>
+
+    <export>
+        <build_type>ament_cmake</build_type>
+    </export>
+</package>
