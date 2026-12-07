@@ -2,6 +2,7 @@
 #include "control/control_node.hpp"
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -58,13 +59,13 @@ constexpr ParamRange kParamRanges[] = {
     {"lon_int_limit", 0.0, 20.0},       {"lon_preview_time", 0.0, 1.0},     {"brake_bias_front", 0.0, 1.0},
     {"brake_rear_margin", 0.0, 1.5},    {"brake_ay_preview", 0.0, 1.0},     {"abs_scale", 0.1, 2.0},
     {"abs_slip_target", 0.01, 0.5},     {"abs_kp", 0.0, 100.0},             {"abs_ki", 0.0, 500.0},
-    {"abs_kd", 0.0, 1.0},               {"brake_front_max", 0.0, 300.0},    {"brake_rear_max", 0.0, 300.0},
+    {"abs_kd", 0.0, 1.0},               {"brake_front_max", 5.0, 300.0},    {"brake_rear_max", 0.0, 300.0},
     {"tc_grip_scale", 0.1, 3.0},        {"tc_grip_corner", 0.1, 3.0},       {"beta_cut", 0.0, 1.0},
     {"beta_cut_full", 0.0, 1.0},        {"tc_slip", 0.0, 1.0},              {"tc_kp", 0.0, 100.0},
-    {"tc_ki", 0.0, 500.0},              {"upshift_rpm", 1000.0, 10000.0},   {"downshift_margin", 0.0, 8000.0},
+    {"tc_ki", 0.0, 500.0},              {"upshift_rpm", 3000.0, 8000.0},    {"downshift_margin", 0.0, 8000.0},
     {"downshift_margin_corner", 0.0, 8000.0}, {"shift_cooldown", 0.0, 5.0}, {"shift_lookahead", 0.0, 0.5},
     {"control_rate_hz", 10.0, 1000.0},
-    {"sim_out_timeout_s", 0.01, 2.0},
+    {"sim_out_timeout_s", 0.02, 2.0},
 };
 
 // Read only once in the constructor: a live change would be silently ignored, so it is rejected.
@@ -81,7 +82,7 @@ bool CommandIsFinite(const Command &c) {
 }  // namespace
 
 ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
-    : rclcpp::Node("control_control", node_options) {
+    : rclcpp::Node("base_software_control", node_options) {
 
   const ControllerParams d{};
   declare_parameter<double>("grip_scale", d.grip_scale);
@@ -167,18 +168,6 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
     throw std::runtime_error("control_rate_hz must be in [10, 1000] Hz, got " + std::to_string(control_rate_hz_));
   }
 
-  // Subscriber & publisher
-  auto qos_best_effort = rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 1));
-  qos_best_effort.best_effort();
-  rclcpp::SubscriptionOptions options;
-  options.callback_group = sub_callback_group_;
-  sub_sim_out_ = create_subscription<custom_msgs::msg::SimOut>(
-      "/sim_out", qos_best_effort, std::bind(&ControlNode::SimOutCbk, this, std::placeholders::_1), options);
-
-  auto qos_reliable = rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 1));
-  qos_reliable.reliable();
-  pub_command_ = create_publisher<custom_msgs::msg::SimIn>("/sim_in", qos_reliable);
-
   // Racing line: 3 rows (x, y, v). Any problem here is fatal (clear message, caught in main()).
   const std::string racing_line_param = declare_parameter<std::string>("racing_line_file", "");
   if (racing_line_param.empty()) {
@@ -249,8 +238,16 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
         throw std::runtime_error(std::string(pv.first) + " must be finite and > 0, got " + std::to_string(pv.second));
       }
     }
-    const double finite_only[] = {veh.h, veh.CdA, veh.ClfA, veh.ClrA, veh.T_eb, veh.k_us,
-                                  veh.df1, veh.dr1, veh.mu1_f, veh.mu1_r};
+    const double non_negative[] = {veh.h, veh.CdA, veh.ClfA, veh.ClrA};
+    for (double nnv : non_negative) {
+      if (!std::isfinite(nnv) || nnv < 0.0) {
+        throw std::runtime_error("vehicle.{cog_height,CdA,ClfA,ClrA} must be finite and >= 0");
+      }
+    }
+    if (veh.Cf < 0.85 || veh.Cr < 0.85) {
+      throw std::runtime_error("vehicle.Cf and vehicle.Cr must be >= 0.85 for Pacejka stability");
+    }
+    const double finite_only[] = {veh.T_eb, veh.k_us, veh.df1, veh.dr1, veh.mu1_f, veh.mu1_r};
     for (double fv : finite_only) {
       if (!std::isfinite(fv)) throw std::runtime_error("vehicle.* parameters must be finite");
     }
@@ -279,14 +276,18 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
     std::vector<double> ilc0;
     double ilc_len = 0.0;
     std::string ilc_line;
-    const std::string line_name = racing_line_file.substr(racing_line_file.find_last_of('/') + 1);
+    const std::size_t slash_pos = racing_line_file.find_last_of("/\\");
+    const std::string line_name =
+        (slash_pos == std::string::npos) ? racing_line_file : racing_line_file.substr(slash_pos + 1);
     if (!LoadIlcInitFile(ilc_file, ilc0, ilc_len, &ilc_line)) {
       RCLCPP_WARN(get_logger(), "ILC init file '%s' not readable: starting from ILC = 1.0", ilc_file.c_str());
-    } else if (!ilc_line.empty() && ilc_line != line_name) {
+    } else if (ilc_line.empty()) {
+      RCLCPP_WARN(get_logger(), "ILC init file '%s' missing '# racing_line=' metadata: ignored", ilc_file.c_str());
+    } else if (ilc_line != line_name) {
       // v4.4.3: lines of similar length (traj_filo2 5212.6 m / traj_filo5 5212.8 m) passed the length check
       RCLCPP_WARN(get_logger(), "ILC init file '%s' made for '%s', current racing line is '%s': ignored",
                   ilc_file.c_str(), ilc_line.c_str(), line_name.c_str());
-    } else if (std::isfinite(ilc_len) && std::abs(ilc_len - controller_.track_length()) > 0.5) {
+    } else if (!std::isfinite(ilc_len) || std::abs(ilc_len - controller_.track_length()) > 0.5) {
       RCLCPP_WARN(get_logger(), "ILC init file '%s' made for a %.1f m line, current line is %.1f m: ignored",
                   ilc_file.c_str(), ilc_len, controller_.track_length());
     } else if (!controller_.SetIlcInit(ilc0)) {
@@ -344,6 +345,18 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
       [this](const std::vector<rclcpp::Parameter> &) { params_dirty_.store(true, std::memory_order_release); });
   params_initialized_ = true;
 
+  // Defer pub/sub and timer creation until parameters, track, ILC, and borders are fully initialized.
+  auto qos_best_effort = rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 1));
+  qos_best_effort.best_effort();
+  rclcpp::SubscriptionOptions options;
+  options.callback_group = sub_callback_group_;
+  sub_sim_out_ = create_subscription<custom_msgs::msg::SimOut>(
+      "/sim_out", qos_best_effort, std::bind(&ControlNode::SimOutCbk, this, std::placeholders::_1), options);
+
+  auto qos_reliable = rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 1));
+  qos_reliable.reliable();
+  pub_command_ = create_publisher<custom_msgs::msg::SimIn>("/sim_in", qos_reliable);
+
   timer_ = rclcpp::create_timer(this, clock_, rclcpp::Duration::from_seconds(1.0 / control_rate_hz_),
                                 std::bind(&ControlNode::TimerLoop, this), timer_callback_group_);
 
@@ -366,6 +379,7 @@ void ControlNode::SimOutCbk(const custom_msgs::msg::SimOut::SharedPtr msg) {
   std::lock_guard<std::mutex> lock(sim_out_msg_mutex_);
   sim_out_msg_ = msg;
   sim_out_rx_time_ = now;
+  ++sim_out_seq_;
 }
 
 rcl_interfaces::msg::SetParametersResult ControlNode::ValidateParameters(
@@ -403,6 +417,35 @@ rcl_interfaces::msg::SetParametersResult ControlNode::ValidateParameters(
         }
       }
     }
+  }
+  auto pending_double = [this, &params](const char *key) {
+    for (const auto &p : params) {
+      if (p.get_name() == key && p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+        return p.as_double();
+      }
+    }
+    return get_parameter(key).as_double();
+  };
+  const double beta_cut = pending_double("beta_cut");
+  const double beta_cut_full = pending_double("beta_cut_full");
+  if (beta_cut >= beta_cut_full) {
+    res.successful = false;
+    res.reason = "'beta_cut' must be strictly less than 'beta_cut_full'";
+    return res;
+  }
+  const double rate_hz = pending_double("control_rate_hz");
+  const double timeout_s = pending_double("sim_out_timeout_s");
+  const double min_timeout = std::max(0.02, 1.5 / std::max(rate_hz, 10.0));
+  if (timeout_s < min_timeout) {
+    res.successful = false;
+    res.reason = "'sim_out_timeout_s' must be >= max(0.02, 1.5 / control_rate_hz)";
+    return res;
+  }
+  if (8000.0 - pending_double("downshift_margin") < 1500.0 ||
+      8000.0 - pending_double("downshift_margin_corner") < 1500.0) {
+    res.successful = false;
+    res.reason = "'downshift_margin' and 'downshift_margin_corner' must keep downshift target >= 1500 RPM";
+    return res;
   }
   return res;
 }
@@ -493,6 +536,7 @@ void ControlNode::ApplyParameterChanges() {
                                p.brake_front_max != old.brake_front_max || p.brake_rear_max != old.brake_rear_max;
   if (profile_changed) {
     // Asynchronous rebuild on the worker thread (the synchronous one took ~14 ms > control period)
+    rebuild_base_version_ = controller_.profile_version();
     controller_.RequestProfileRebuild();
     profile_rebuild_requested_ = true;
     RCLCPP_INFO(get_logger(), "Speed profile rebuild requested (lat=%.2f, brk=%.2f, drv=%.2f, v_max=%.1f)",
@@ -516,24 +560,21 @@ void ControlNode::Publish(const Command &cmd) {
 }
 
 void ControlNode::TimerLoop() {
+  if (params_dirty_.exchange(false, std::memory_order_acq_rel)) {
+    ApplyParameterChanges();
+  }
+
   custom_msgs::msg::SimOut::SharedPtr msg;
   SteadyClock::time_point rx_time;
+  std::uint64_t rx_seq = 0;
   {
     std::lock_guard<std::mutex> lock(sim_out_msg_mutex_);
     msg     = sim_out_msg_;
     rx_time = sim_out_rx_time_;
+    rx_seq  = sim_out_seq_;
   }
   if (!msg) {
     return;
-  }
-
-  if (params_dirty_.exchange(false, std::memory_order_acq_rel)) {
-    ApplyParameterChanges();
-  }
-  if (profile_rebuild_requested_ && controller_.profile_version() != logged_profile_version_) {
-    logged_profile_version_    = controller_.profile_version();
-    profile_rebuild_requested_ = false;
-    RCLCPP_INFO(get_logger(), "Speed profile rebuilt: est lap %.2f s", EstimateProfileLapTime());
   }
 
   // ---- /sim_out staleness failsafe: no message, or a frozen stamp, for longer than sim_out_timeout_s
@@ -563,11 +604,13 @@ void ControlNode::TimerLoop() {
   }
 
   // ---- Same sample as last tick (timer faster than /sim_out): do not re-run Step(), re-publish
-  if (stamp > 0.0 && stamp == last_stamp_processed_ && have_last_cmd_) {
+  const bool same_sample = (stamp > 0.0) ? (stamp == last_stamp_processed_) : (rx_seq == last_seq_processed_);
+  if (same_sample && have_last_cmd_) {
     pub_command_->publish(last_out_);
     return;
   }
   last_stamp_processed_ = stamp;
+  last_seq_processed_   = rx_seq;
 
   VehicleState st;
   st.t_sim           = stamp;
@@ -598,6 +641,11 @@ void ControlNode::TimerLoop() {
                        msg->track_limit_rl || msg->track_limit_rr;
 
   Command cmd = controller_.Step(st, 1.0 / control_rate_hz_);
+  if (profile_rebuild_requested_ && controller_.profile_version() != rebuild_base_version_) {
+    logged_profile_version_    = controller_.profile_version();
+    profile_rebuild_requested_ = false;
+    RCLCPP_INFO(get_logger(), "Speed profile rebuilt: est lap %.2f s", EstimateProfileLapTime());
+  }
   if (!CommandIsFinite(cmd)) {  // defence in depth: Step() already guarantees finite outputs
     RCLCPP_ERROR_THROTTLE(get_logger(), *clock_, 1000, "Non-finite command from controller: failsafe command sent");
     cmd = controller_.SafeCommand();

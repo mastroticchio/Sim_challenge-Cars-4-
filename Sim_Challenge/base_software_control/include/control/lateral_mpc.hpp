@@ -19,26 +19,26 @@ struct MpcConfig {
   double steer_rate_max   = 3.40;   // [rad/s] max steering rate
 
   // Identified nonlinear Pacejka + yaw inertia parameters (from 360k telemetry samples, R^2 = 0.9945)
-  double Iz               = 1326.3; // [kg m^2] yaw moment of inertia
+  double Iz               = 1326.0; // [kg m^2] yaw moment of inertia
   double Bf = 13.013, Cf = 1.623, df0 = 1.770, df1 = -0.306;
   double Br = 11.081, Cr = 1.817, dr0 = 1.620, dr1 = -0.242;
   double tyre_scale       = 1.00;   // [-] overall lateral tyre force multiplier
 
-  // Stage weights
-  double w_ey             = 18.0;   // [1/m^2] lateral tracking error weight
-  double w_course         = 28.0;   // [1/rad^2] course-angle error (e_psi + vy/vx) weight
-  double w_yaw_rate       = 2.5;    // [s^2/rad^2] yaw-rate tracking weight
+  // Stage weights (aligned with validated parameters.param.yaml)
+  double w_ey             = 5.18;   // [1/m^2] lateral tracking error weight
+  double w_course         = 14.58;  // [1/rad^2] course-angle error (e_psi + vy/vx) weight
+  double w_yaw_rate       = 20.0;   // [s^2/rad^2] yaw-rate tracking weight
   double w_alpha_r        = 12.0;   // [1/rad^2] nominal rear slip regularization
   double w_u_ff           = 1.5;    // [1/rad^2] deviation from nonlinear steady-state steer
-  double w_du             = 45.0;   // [1/rad^2] steering rate smoothness weight (per step)
+  double w_du             = 61.0;   // [1/rad^2] steering rate smoothness weight (per step)
   double w_d2u            = 20.0;   // [1/rad^2] steering jerk smoothness weight
 
-  // Safety constraints (enforced along the entire horizon via exact-penalty ADMM)
-  double alpha_r_limit    = 0.088;  // [rad] ~5.0 deg rear slip bound (Pacejka peak is at 6.06 deg!)
+  // Safety constraints (enforced along the entire horizon via quadratic-penalty ADMM)
+  double alpha_r_limit    = 0.0945;  // [rad] ~5.0 deg rear slip bound (Pacejka peak is at 6.06 deg!)
   double alpha_f_limit    = 0.155;  // [rad] ~8.9 deg front slip bound (prevents 18 deg understeer plowing!)
   double border_margin    = 1.05;   // [m] half-track (0.803m) + 0.25m safety buffer from white lines
-  double p_alpha_slack    = 8000.0; // [-] exact-proximal penalty weight on rear slip bound
-  double p_border_slack   = 800.0;  // [-] exact-proximal penalty weight on the track-limit bounds
+  double p_alpha_slack    = 8000.0; // [-] quadratic penalty weight on rear slip bound
+  double p_border_slack   = 800.0;  // [-] quadratic penalty weight on the track-limit bounds
 
   int rti_iters           = 2;      // sequential nonlinear Real-Time Iterations per step
   int admm_iters          = 45;     // max ADMM iterations per QP solve (with convergence check)

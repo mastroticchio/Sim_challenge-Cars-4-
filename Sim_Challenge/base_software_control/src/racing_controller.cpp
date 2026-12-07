@@ -250,12 +250,13 @@ void RacingController::UpdateIlcOnLapComplete() {
       const double sbf = std::max(ilc_max_sbf_[b], ilc_max_sbf_[b1]);
       const bool off   = (ilc_offtrack_[b] != 0) || (ilc_offtrack_[b1] != 0);
 
+      const bool both_visited = (ilc_visited_[b] != 0) && (ilc_visited_[b1] != 0);
       double delta = 0.0;
       if (off || ar > 0.105 || ey > 1.15) {
         delta = -1.5 * params.ilc_step_down;
       } else if (ar > 0.090 || ey > 0.90) {
         delta = -params.ilc_step_down;
-      } else if (ar < 0.078 && af < 0.135 && ey < 0.72 && sbf < 0.18) {
+      } else if (both_visited && ar < 0.078 && af < 0.135 && ey < 0.72 && sbf < 0.18) {
         const double m_ar = std::clamp((0.078 - ar) / 0.042, 0.25, 1.0);
         delta = +params.ilc_step_up * m_ar;
       }
@@ -293,6 +294,15 @@ void RacingController::ResetStates() {
   prev_rpm_ = 0.0;
   rpm_dot_filt_ = 0.0;
   brake_eff_ = 1.0;
+  rw_f_est_ = veh.Rw_f;
+  rw_f_init_ = false;
+  rw_r_est_ = 0.3095;
+  rw_r_init_ = false;
+  last_pedal_cmd_ = 0.0;
+  last_valid_steer_ = 0.0;
+  last_valid_vx_ = 0.0;
+  last_valid_rpm_ = 0.0;
+  last_valid_gear_ = 1;
   since_shift_ = 1e3;
   gear_cmd_ = 0;
   have_prev_ = false;
@@ -338,10 +348,12 @@ void RacingController::LoadTrack(const std::vector<double>& x, const std::vector
     const std::size_t j = i % n_raw;
     s_raw[i] = s_raw[i - 1] + std::hypot(x[j] - x[i - 1], y[j] - y[i - 1]);
   }
-  length_ = s_raw.back();
-  if (!(length_ > 10.0 * ds_)) throw std::runtime_error("RacingController: racing line too short / degenerate");
+  const double len = s_raw.back();
+  constexpr double kNominalDs = 0.5;
+  if (!(len > 10.0 * kNominalDs)) throw std::runtime_error("RacingController: racing line too short / degenerate");
 
-  const std::size_t n = static_cast<std::size_t>(std::floor(length_ / ds_));
+  length_ = len;
+  const std::size_t n = static_cast<std::size_t>(std::floor(length_ / kNominalDs));
   ds_ = length_ / static_cast<double>(n);
   x_.assign(n, 0); y_.assign(n, 0); v_csv_.assign(n, 0); s_.assign(n, 0);
   std::size_t k = 0;
@@ -427,7 +439,7 @@ bool RacingController::LoadTrackBorders(const std::vector<double>& in_x, const s
   if (!all_finite(in_x) || !all_finite(in_y) || !all_finite(out_x) || !all_finite(out_y)) return false;
 
   auto signed_offset = [&](const std::vector<double>& bx, const std::vector<double>& by,
-                           std::size_t& hint, bool first, std::size_t idx_pt) {
+                           std::size_t& hint, bool first, std::size_t idx_pt, bool& ok_out) {
     const long nb = static_cast<long>(bx.size());
     const double px = x_[idx_pt], py = y_[idx_pt];
     long best = static_cast<long>(hint);
@@ -439,18 +451,32 @@ bool RacingController::LoadTrackBorders(const std::vector<double>& in_x, const s
       const double d = (bx[j] - px) * (bx[j] - px) + (by[j] - py) * (by[j] - py);
       if (d < best_d) { best_d = d; best = static_cast<long>(j); }
     }
+    if (!first && (!std::isfinite(best_d) || best_d > 30.0 * 30.0)) {
+      for (long j = 0; j < nb; ++j) {
+        const double d = (bx[static_cast<std::size_t>(j)] - px) * (bx[static_cast<std::size_t>(j)] - px) +
+                         (by[static_cast<std::size_t>(j)] - py) * (by[static_cast<std::size_t>(j)] - py);
+        if (d < best_d) { best_d = d; best = j; }
+      }
+    }
+    ok_out = std::isfinite(best_d) && (best_d <= 50.0 * 50.0);
     hint = static_cast<std::size_t>(best);
     const double ux = std::cos(psi_[idx_pt]), uy = std::sin(psi_[idx_pt]);
     return -(bx[hint] - px) * uy + (by[hint] - py) * ux;
   };
 
+  std::vector<double> bl(n, 0.0), br(n, 0.0);
   std::size_t hi = 0, ho = 0;
   for (std::size_t i = 0; i < n; ++i) {
-    const double ey_a = signed_offset(in_x, in_y, hi, i == 0, i);
-    const double ey_b = signed_offset(out_x, out_y, ho, i == 0, i);
-    border_left_[i]  = std::max(ey_a, ey_b);
-    border_right_[i] = std::min(ey_a, ey_b);
+    bool ok_a = false, ok_b = false;
+    const double ey_a = signed_offset(in_x, in_y, hi, i == 0, i, ok_a);
+    const double ey_b = signed_offset(out_x, out_y, ho, i == 0, i, ok_b);
+    if (!ok_a || !ok_b || !std::isfinite(ey_a) || !std::isfinite(ey_b)) return false;
+    bl[i] = std::max(ey_a, ey_b);
+    br[i] = std::min(ey_a, ey_b);
+    if (bl[i] - br[i] < 2.0) return false;
   }
+  border_left_ = std::move(bl);
+  border_right_ = std::move(br);
   return true;
 }
 
@@ -614,7 +640,9 @@ void RacingController::Project(double x, double y, double& s, double& e_y, doubl
   const double ux = tx / seg, uy = ty / seg;
   const double dx = x - x_[i0], dy = y - y_[i0];
   const double along = dx * ux + dy * uy;
-  s = std::fmod(s_[i0] + along + length_, length_);
+  s = std::fmod(s_[i0] + along, length_);
+  if (s < 0.0) s += length_;
+  if (s >= length_) s = 0.0;
   e_y = -dx * uy + dy * ux;
   psi_ref = std::atan2(uy, ux);
 }
@@ -622,11 +650,15 @@ void RacingController::Project(double x, double y, double& s, double& e_y, doubl
 // =============================================================================================
 //                                      SMART GEARSHIFT
 // =============================================================================================
-int RacingController::SelectGear(const VehicleState& st, double dt, bool braking, double ay_abs) {
+int RacingController::SelectGear(const VehicleState& st, double dt, bool braking, double ay_abs, double vx) {
   since_shift_ += dt;
   const int fb = std::clamp(st.gear, 1, 6);
   if (gear_cmd_ < 1) gear_cmd_ = fb;
-  if (fb != gear_cmd_ || since_shift_ < params.shift_cooldown) return gear_cmd_;
+  if (fb != gear_cmd_) {
+    if (since_shift_ > 0.6) gear_cmd_ = fb;
+    return gear_cmd_;
+  }
+  if (since_shift_ < params.shift_cooldown) return gear_cmd_;
 
   // v4.4.2: predict over the real shift latency (sim keeps full torque in the old gear for ~208 ms, then
   // engages): command the upshift so the change completes at upshift_rpm, just below the 8000 rpm limiter.
@@ -639,8 +671,11 @@ int RacingController::SelectGear(const VehicleState& st, double dt, bool braking
     return ++gear_cmd_;
   }
   if (gear_cmd_ > 1) {
+    const double v_pos = std::max(vx, 0.0);
+    const double rpm_ground_cur = v_pos * veh.G[gear_cmd_ - 1] / veh.Rw * (30.0 / kPi);
+    const double rpm_eff = std::max(st.engine_rpm, rpm_ground_cur);
     // Block mid-corner / trail-braking downshifts at moderate-high lateral g to avoid rear engine-brake upsets
-    if (ay_abs > 8.5 && st.engine_rpm > 4000.0) {
+    if (ay_abs > 8.5 && rpm_eff > 4000.0) {
       return gear_cmd_;
     }
     double margin = params.downshift_margin;
@@ -649,8 +684,10 @@ int RacingController::SelectGear(const VehicleState& st, double dt, bool braking
     } else if (!braking) {
       margin = 0.5 * (params.downshift_margin + params.downshift_margin_corner);
     }
-    const double rpm_low = st.engine_rpm * veh.G[gear_cmd_ - 2] / veh.G[gear_cmd_ - 1];
-    if (rpm_low < 8000.0 - margin) {
+    const double ratio_down = veh.G[gear_cmd_ - 2] / veh.G[gear_cmd_ - 1];
+    const double rpm_low_eng = st.engine_rpm * ratio_down;
+    const double rpm_low_gnd = rpm_ground_cur * ratio_down;
+    if (std::max(rpm_low_eng, rpm_low_gnd) < 8000.0 - margin) {
       since_shift_ = 0.0;
       return --gear_cmd_;
     }
@@ -675,19 +712,25 @@ Command RacingController::SafeCommand() const {
   return c;
 }
 
-bool RacingController::SanitizeInput(const VehicleState& raw, VehicleState& out) {
+bool RacingController::SanitizeInput(const VehicleState& raw, VehicleState& out,
+                                     bool* raw_ax_bad, bool* raw_bp_bad) {
   out = raw;
   // Critical fields: without them there is no localisation / dynamics -> safe command.
   const bool crit_ok = std::isfinite(raw.x) && std::isfinite(raw.y) && std::isfinite(raw.heading) &&
                        std::isfinite(raw.vx) && std::isfinite(raw.vy) && std::isfinite(raw.yaw_rate) &&
+                       std::abs(raw.x) < 1e9 && std::abs(raw.y) < 1e9 &&
                        std::abs(raw.vx) < 150.0 && std::abs(raw.vy) < 150.0 && std::abs(raw.yaw_rate) < 20.0;
   if (!crit_ok) return false;
 
   // Non-critical fields: substitute a safe value instead of letting NaN latch into filters/integrators.
   if (!std::isfinite(out.t_sim)) out.t_sim = 0.0;  // -> geometric dt fallback
-  if (!std::isfinite(out.ax)) out.ax = 0.0;
+  const bool ax_bad = !std::isfinite(raw.ax);
+  if (raw_ax_bad) *raw_ax_bad = ax_bad;
+  if (ax_bad) out.ax = 0.0;
   if (!std::isfinite(out.ay)) out.ay = out.vx * out.yaw_rate;
-  if (!out.has_steer_angle || !std::isfinite(out.steer_angle)) {
+  if (out.has_steer_angle && std::isfinite(out.steer_angle)) {
+    last_valid_steer_ = out.steer_angle;
+  } else {
     out.has_steer_angle = false;  // MPC dead-reckons the road-wheel angle from its command history
     out.steer_angle = last_valid_steer_;
   }
@@ -696,6 +739,8 @@ bool RacingController::SanitizeInput(const VehicleState& raw, VehicleState& out)
   } else {
     out.engine_rpm = last_valid_rpm_;
   }
+  out.has_front_wheels = std::isfinite(raw.wheel_fl) || std::isfinite(raw.wheel_fr);
+  out.has_rear_wheels  = std::isfinite(raw.wheel_rl) || std::isfinite(raw.wheel_rr);
   auto fix_pair = [](double& a, double& b) {
     const bool fa = std::isfinite(a), fb = std::isfinite(b);
     if (fa && fb) return;
@@ -709,9 +754,27 @@ bool RacingController::SanitizeInput(const VehicleState& raw, VehicleState& out)
   };
   fix_pair(out.wheel_fl, out.wheel_fr);
   fix_pair(out.wheel_rl, out.wheel_rr);
-  for (double* bp : {&out.brake_p_fl, &out.brake_p_fr, &out.brake_p_rl, &out.brake_p_rr}) {
-    if (!std::isfinite(*bp)) *bp = 0.0;
-  }
+  bool bp_bad = false;
+  auto fix_bp_pair = [&bp_bad](double& a, double& b) {
+    const bool fa = std::isfinite(a) && a >= -1e3;
+    const bool fb = std::isfinite(b) && b >= -1e3;
+    if (!fa || !fb) bp_bad = true;
+    if (fa && fb) {
+      a = std::max(a, 0.0);
+      b = std::max(b, 0.0);
+    } else if (fa) {
+      a = std::max(a, 0.0);
+      b = a;
+    } else if (fb) {
+      b = std::max(b, 0.0);
+      a = b;
+    } else {
+      a = b = 0.0;
+    }
+  };
+  fix_bp_pair(out.brake_p_fl, out.brake_p_fr);
+  fix_bp_pair(out.brake_p_rl, out.brake_p_rr);
+  if (raw_bp_bad) *raw_bp_bad = bp_bad;
   // Transient gear values (0 / out of range during a shift) keep the last valid gear
   if (out.gear >= 1 && out.gear <= 6) {
     last_valid_gear_ = out.gear;
@@ -815,10 +878,16 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     LaunchAsyncProfileRebuild();
   }
 
+  // Detect simulation restart before SanitizeInput substitutes sticky run states
+  if (std::isfinite(st_raw.t_sim) && st_raw.t_sim > 0.0 && prev_t_sim_ > 0.0 && st_raw.t_sim < prev_t_sim_ - 0.5) {
+    ResetStates();
+  }
+
   // v4.4: input guard on ALL fields. Critical fields invalid -> safe command (hold steer, moderate brake);
   // non-critical fields invalid -> substituted, so no NaN can latch into persistent states.
   VehicleState st_in;
-  if (!SanitizeInput(st_raw, st_in)) {
+  bool ax_bad = false, bp_bad = false;
+  if (!SanitizeInput(st_raw, st_in, &ax_bad, &bp_bad)) {
     ++fault_count_;
     diag_.fault_count = fault_count_;
     return SafeCommand();
@@ -969,19 +1038,16 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   }
 
   // ---- 4) LONGITUDINAL: bias-free speed tracking + online rear-slip safety governor
+  const bool reverse_hold = (vx < -0.5);
+  bool drive_saturated = false;
+  bool brake_saturated = false;
+
   const double v_ref = Interp(v_prof_, s);
   const double s_ff = s + std::max(vx, 1.0) * params.lon_preview_time;
   const double a_ff = Interp(a_prof_, s_ff);
   const double e_v = v_ref - vx;
 
   const double a_cmd = a_ff + params.lon_kp * e_v + params.lon_ki * int_lon_;
-  const double a_hi = AxDriveMax(params, veh, vx) + 2.0;
-  const double a_lo = -AxBrakeMax(params, veh, vx) - 2.0;
-  if (dt > 0.0 && (a_cmd < a_hi || e_v < 0.0) && (a_cmd > a_lo || e_v > 0.0)) {
-    int_lon_ += e_v * dt;
-  }
-  const double int_max = params.lon_int_limit / std::max(params.lon_ki, 1e-4);
-  int_lon_ = std::clamp(int_lon_, -int_max, int_max);
 
   const int gi = std::clamp(st.gear, 1, 6) - 1;
   const double G = veh.G[gi];
@@ -992,9 +1058,9 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     F_des = std::min(F_des, F_coast);
   }
 
-  const bool is_braking = (F_des < F_coast - kBrakeDeadband);
+  const bool is_braking = reverse_hold || (F_des < F_coast - kBrakeDeadband);
   const double ay_meas = std::max(std::abs(vx * st.yaw_rate), std::abs(st.ay));
-  cmd.gear = SelectGear(st, dt, is_braking, ay_meas);
+  cmd.gear = reverse_hold ? 1 : SelectGear(st, dt, is_braking, ay_meas, vx);
 
   // v4.4: front wheels roll along the steered wheel plane: v_x,wheel * cos(delta) + v_y,front * sin(delta)
   // (was the body vx, biasing front slip up by 2-5 points at delta = 0.2-0.32 rad in slow corners).
@@ -1009,16 +1075,16 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
 
   // Online front & rear effective rolling radius calibration on free-rolling straights
   if (!is_braking && esp_bar < 0.5 && vx > 15.0 && std::abs(st.yaw_rate) < 0.05) {
-    if (st.wheel_fl > 10.0 && st.wheel_fr > 10.0) {
-      const double rw_meas = std::clamp(vx / (0.5 * (st.wheel_fl + st.wheel_fr)), 0.25, 0.38);
-      if (!rw_f_init_) {
-        rw_f_est_ = rw_meas;
-        rw_f_init_ = true;
-      } else if (dt > 0.0) {
+    if (st.has_front_wheels && st.wheel_fl > 10.0 && st.wheel_fr > 10.0) {
+      const double rw_meas = std::clamp(vx / (0.5 * (st.wheel_fl + st.wheel_fr)),
+                                        0.92 * veh.Rw_f, 1.08 * veh.Rw_f);
+      rw_f_init_ = true;
+      if (dt > 0.0) {
         rw_f_est_ += (dt / (0.3 + dt)) * (rw_meas - rw_f_est_);
       }
     }
-    if (last_pedal_cmd_ < 0.01 && std::abs(st.ax) < 0.8 && st.wheel_rl > 10.0 && st.wheel_rr > 10.0) {
+    if (st.has_rear_wheels && last_pedal_cmd_ < 0.01 && std::abs(st.ax) < 0.8 &&
+        st.wheel_rl > 10.0 && st.wheel_rr > 10.0) {
       const double rwr_meas = std::clamp(vx / (0.5 * (st.wheel_rl + st.wheel_rr)), 0.28, 0.34);
       // v4.4: rw_r_est_ starts from the verified free-rolling 0.3095 m, so the first sample is filtered too
       // (was copied raw, error up to the clamp range).
@@ -1029,8 +1095,8 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     }
   }
 
-  // Online carbon-ceramic brake thermal efficiency observer
-  if (dt > 0.0) {
+  // Online carbon-ceramic brake thermal efficiency observer (skip when ax or brake pressure was substituted)
+  if (dt > 0.0 && !reverse_hold && !ax_bad && !bp_bad) {
     const double p_front_sum = st.brake_p_fl + st.brake_p_fr;
     const double p_rear_sum  = st.brake_p_rl + st.brake_p_rr;
     const double p_avg_total = 0.5 * (p_front_sum + p_rear_sum);
@@ -1052,14 +1118,19 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   if (!is_braking) {
     const double ay_tc = std::max(std::abs(ay_filt_), std::abs(st.ay));
     const double Fz0r = veh.m * veh.g * veh.a / veh.L;
-    const double a_lt = std::clamp(a_cmd, 0.0, std::max(AxDriveMax(params, veh, vx), 0.0));
-    const double Fzr = Fz0r + 0.5 * veh.rho * veh.ClrA * vx * vx + veh.m * a_lt * veh.h / veh.L;
-    const double mur = std::max(veh.dr0 + veh.dr1 * (Fzr - Fz0r) / Fz0r, 0.70);
-    const double corner_blend = std::clamp((ay_tc - 4.0) / 10.0, 0.0, 1.0);
-    const double tc_env = params.tc_grip_scale + corner_blend * (params.tc_grip_corner - params.tc_grip_scale);
-    const double F_tot = tc_env * mur * Fzr;
-    const double Fy_r = veh.m * ay_tc * veh.a / veh.L;
-    double F_x_max = std::sqrt(std::max(F_tot * F_tot - Fy_r * Fy_r, 0.0));
+    const double ax_drv_cap = std::max(AxDriveMax(params, veh, vx), 0.0);
+    double a_lt = std::clamp(st.ax, 0.0, ax_drv_cap);
+    double F_x_max = 0.0;
+    for (int lt_it = 0; lt_it < 2; ++lt_it) {
+      const double Fzr = Fz0r + 0.5 * veh.rho * veh.ClrA * vx * vx + veh.m * a_lt * veh.h / veh.L;
+      const double mur = std::max(veh.dr0 + veh.dr1 * (Fzr - Fz0r) / Fz0r, 0.70);
+      const double corner_blend = std::clamp((ay_tc - 4.0) / 10.0, 0.0, 1.0);
+      const double tc_env = params.tc_grip_scale + corner_blend * (params.tc_grip_corner - params.tc_grip_scale);
+      const double F_tot = tc_env * mur * Fzr;
+      const double Fy_r = veh.m * ay_tc * veh.a / veh.L;
+      F_x_max = std::sqrt(std::max(F_tot * F_tot - Fy_r * Fy_r, 0.0));
+      a_lt = std::clamp((F_x_max - veh.c2 * vx * vx) / veh.m, 0.0, ax_drv_cap);
+    }
 
     // Proactive rear slip-angle governor: relaxed start at 4.5 deg (MPC already bounds alpha_r <= 5.0 deg)
     const double ar_scale = std::clamp(1.0 - (ar_abs - 0.078) / 0.030, 0.0, 1.0);
@@ -1074,7 +1145,7 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     const double beta_span = std::max(params.beta_cut_full - params.beta_cut, 0.02);
     F_x_max *= std::clamp(1.0 - (beta_eff - params.beta_cut) / beta_span, 0.0, 1.0);
 
-    if (st.wheel_rl > 0.0 || st.wheel_rr > 0.0) {
+    if (st.has_rear_wheels && (st.wheel_rl > 0.0 || st.wheel_rr > 0.0)) {
       const double v_rl = std::max(v_wheel[2], 3.0);
       const double v_rr = std::max(v_wheel[3], 3.0);
       const double s_rl = (st.wheel_rl * rw_r_est_ - v_rl) / v_rl;
@@ -1095,12 +1166,16 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
       tc_int_ = std::max(0.0, tc_int_ - 4.0 * dt);
     }
 
+    const double F_des_pre = F_des;
     F_des = std::min(F_des, F_x_max);
     const double rpm = std::max(st.engine_rpm, 900.0);
     cmd.pedal = std::clamp(PedalForTorque(F_des * veh.Rw / G, rpm), 0.0, 1.0);
     // v4.4: ESP differential braking active -> no throttle (contract: never throttle and brake together;
     // was pedal * (1 - esp_bar / 15) with up to 15 bar of ESP brake on the outer front wheel).
     if (esp_wheel >= 0 && esp_bar > 0.0) cmd.pedal = 0.0;
+    if (F_des_pre > F_x_max + 1.0 || cmd.pedal >= 0.999 || (esp_wheel >= 0 && esp_bar > 0.0)) {
+      drive_saturated = true;
+    }
   } else {
     if (dt > 0.0) tc_int_ = std::max(0.0, tc_int_ - 5.0 * dt);
     cmd.pedal = 0.0;
@@ -1108,10 +1183,11 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   last_pedal_cmd_ = cmd.pedal;
 
   // ---- 6) BRAKING: slip-adaptive dynamic bias + rear slip protection + 4-wheel rate-damped ABS
-  const std::array<double, 4> omega{st.wheel_fl, st.wheel_fr, st.wheel_rl, st.wheel_rr};
+  const std::array<double, 4> omega{std::max(st.wheel_fl, 0.0), std::max(st.wheel_fr, 0.0),
+                                    std::max(st.wheel_rl, 0.0), std::max(st.wheel_rr, 0.0)};
   const std::array<double, 4> rw_arr{rw_f_est_, rw_f_est_, rw_r_est_, rw_r_est_};
-  const bool have_front_wheels = (st.wheel_fl > 0.0 || st.wheel_fr > 0.0);
-  const bool have_rear_wheels = (st.wheel_rl > 0.0 || st.wheel_rr > 0.0);
+  const bool have_front_wheels = st.has_front_wheels;
+  const bool have_rear_wheels = st.has_rear_wheels;
 
   // Slip-based adaptive brake bias: shift braking rearward when front works hard and rear is underutilized
   double sf_live = 0.0, sr_live = 0.0;
@@ -1125,16 +1201,20 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
       sr_live = std::max((vr0 - omega[2] * rw_arr[2]) / vr0, (vr1 - omega[3] * rw_arr[3]) / vr1);
     }
   }
-  if (dt > 0.0) {
+  if (dt > 0.0 && !reverse_hold) {
     if (is_braking && vx > 15.0 && have_front_wheels && have_rear_wheels) {
       if (ay_meas < 5.0 && std::abs(alpha_r) < 0.045) {
-        if (sf_live > 0.065 && sr_live < 0.055) {
+        const bool rear_near_cap =
+            (std::max(st.brake_p_rl, st.brake_p_rr) > 0.90 * params.brake_rear_max * 1e5);
+        if (sf_live > 0.065 && sr_live < 0.055 && !rear_near_cap) {
           bias_adapt_ -= 0.45 * (sf_live - sr_live) * dt;  // move bias rearward to share braking load
         } else if (sr_live > 0.075) {
           bias_adapt_ += 0.80 * (sr_live - 0.065) * dt;    // pull forward if rear starts locking
         }
       } else if (std::abs(alpha_r) > 0.055 || ay_meas > 8.0) {
         bias_adapt_ += (dt / 0.25) * (0.0 - bias_adapt_);  // return to nominal bias during trail-braking
+      } else if (sr_live > 0.075) {
+        bias_adapt_ += 0.80 * (sr_live - 0.065) * dt;      // rear lock protection in 5..8 m/s^2 band
       }
       bias_adapt_ = std::clamp(bias_adapt_, -0.14, +0.04);
     } else {
@@ -1143,7 +1223,11 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   }
 
   std::array<double, 4> brake_raw{0.0, 0.0, 0.0, 0.0};
-  if (is_braking) {
+  if (reverse_hold) {
+    const double bf = 0.25 * params.brake_front_max;
+    const double br = 0.25 * params.brake_rear_max;
+    brake_raw = {bf, bf, br, br};
+  } else if (is_braking) {
     double F_b = F_coast - F_des;
 
     // If rear slip angle |alpha_r| rises during trail-braking, gently ease forward load transfer
@@ -1173,17 +1257,23 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     const double Fyf = veh.m * ay * veh.b / veh.L;
     const double Fyr = veh.m * ay * veh.a / veh.L;
 
+    const double bar_per_N_f = rw_f_est_ / (2.0 * veh.K_brake_f * brake_eff_) / 1e5;
+    const double bar_per_N_r = veh.Rw / (2.0 * veh.K_brake_r * brake_eff_) / 1e5;
+    const double Ff_hw_max = params.brake_front_max / std::max(bar_per_N_f, 1e-9);
+    const double Fr_hw_max = params.brake_rear_max / std::max(bar_per_N_r, 1e-9);
+
     const double Ff_max = std::max(std::sqrt(std::max(Ff_tot * Ff_tot - Fyf * Fyf, 0.0)), 0.55 * Ff_tot);
     // Drop rear brake contribution if |alpha_r| grows past 3.2 deg so rear tyres keep lateral grip
     const double ar_rear_guard = std::clamp(1.0 - (std::abs(alpha_r) - 0.055) / 0.035, 0.0, 1.0);
-    const double Fr_max = ar_rear_guard * std::max(
+    const double Fr_tyre = ar_rear_guard * std::max(
         params.brake_rear_margin * std::sqrt(std::max(Fr_tot * Fr_tot - Fyr * Fyr, 0.0)) + F_coast, 0.0);
+    const double Fr_max = std::min(Fr_tyre, Fr_hw_max);
 
     const double overspeed = std::max(vx - v_ref, 0.0);
     const double min_k_steer = std::clamp(0.45 + 0.15 * overspeed, 0.45, 0.90);
     const double steer_use = std::abs(cmd.steer) / std::max(params.steer_limit, 0.05);
     const double k_steer = std::clamp((1.0 - steer_use) / 0.35, min_k_steer, 1.0);
-    const double Ff_cap = k_steer * Ff_max;
+    const double Ff_cap = std::min(k_steer * Ff_max, Ff_hw_max);
 
     double bias_f = params.brake_bias_front;
     if (params.dynamic_brake_bias) {
@@ -1194,9 +1284,8 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     double Ff = std::min(bias_f * F_b, Ff_cap);
     double Fr = std::min(F_b - Ff, Fr_max);
     Ff = std::min(F_b - Fr, Ff_cap);
+    if (Ff + Fr < F_b - 50.0) brake_saturated = true;
 
-    const double bar_per_N_f = rw_f_est_ / (2.0 * veh.K_brake_f * brake_eff_) / 1e5;
-    const double bar_per_N_r = veh.Rw / (2.0 * veh.K_brake_r * brake_eff_) / 1e5;
     const double bf = std::min(Ff * bar_per_N_f, params.brake_front_max);
     const double br = std::min(Fr * bar_per_N_r, params.brake_rear_max);
     brake_raw = {bf, bf, br, br};
@@ -1214,7 +1303,7 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
 
   for (std::size_t w_i = 0; w_i < 4; ++w_i) {
     const bool sensor_ok = (w_i < 2) ? have_front_wheels : have_rear_wheels;
-    if (params.abs_enable && sensor_ok && vx > 5.0 && brake_raw[w_i] > 1.0) {
+    if (params.abs_enable && !reverse_hold && sensor_ok && vx > 5.0 && brake_raw[w_i] > 1.0) {
       const double v_ref_w = std::max(v_wheel[w_i], 3.0);
       const double slip_b = (v_ref_w - omega[w_i] * rw_arr[w_i]) / v_ref_w;
       const double slip_dot = (dt > 1e-4) ? std::clamp((slip_b - prev_slip_b_[w_i]) / dt, -20.0, 20.0) : 0.0;
@@ -1230,12 +1319,25 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
       }
       const double kd_term = (slip_b > 0.08) ? std::min(params.abs_kd * std::max(slip_dot, 0.0), 0.30) : 0.0;
       const double red = std::clamp(params.abs_kp * std::max(err, 0.0) + kd_term + abs_int_[w_i], 0.0, 0.96);
+      if (red > 0.10) brake_saturated = true;
       brake_out[w_i] = std::clamp(brake_raw[w_i] * (1.0 - red), 0.0, b_max[w_i]);
     } else {
       if (dt > 0.0) abs_int_[w_i] = std::max(0.0, abs_int_[w_i] - 6.0 * dt);
       prev_slip_b_[w_i] = 0.0;
       brake_out[w_i] = std::clamp(brake_raw[w_i], 0.0, b_max[w_i]);
     }
+  }
+
+  if (dt > 0.0 && !reverse_hold) {
+    const double a_hi = AxDriveMax(params, veh, vx) + 2.0;
+    const double a_lo = -AxBrakeMax(params, veh, vx) - 2.0;
+    const bool allow_up = (!drive_saturated) && (a_cmd < a_hi);
+    const bool allow_down = (!brake_saturated) && (a_cmd > a_lo);
+    if ((e_v >= 0.0 && allow_up) || (e_v < 0.0 && allow_down)) {
+      int_lon_ += e_v * dt;
+    }
+    const double int_max = params.lon_int_limit / std::max(params.lon_ki, 1e-4);
+    int_lon_ = std::clamp(int_lon_, -int_max, int_max);
   }
 
   cmd.brake_fl = brake_out[0];
@@ -1245,9 +1347,10 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
 
   // Record per-bin telemetry for ILC lap-to-lap speed learning
   double ilc_mean = 1.0;
-  if (!ilc_scale_.empty() && vx > 8.0) {
+  if (!ilc_scale_.empty() && vx > 8.0 && std::isfinite(s) && length_ > 0.0) {
     const std::size_t nb = ilc_scale_.size();
-    const std::size_t bi = static_cast<std::size_t>((s / length_) * static_cast<double>(nb)) % nb;
+    const double bin_f = std::clamp((s / length_) * static_cast<double>(nb), 0.0, static_cast<double>(nb) - 1e-9);
+    const std::size_t bi = std::min(static_cast<std::size_t>(bin_f), nb - 1);
     ilc_visited_[bi] = 1;
     ilc_max_ar_[bi] = std::max(ilc_max_ar_[bi], std::abs(alpha_r));
     ilc_max_af_[bi] = std::max(ilc_max_af_[bi], std::abs(alpha_f));

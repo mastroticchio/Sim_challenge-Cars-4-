@@ -26,9 +26,9 @@ namespace control {
  */
 
 struct ControllerParams {
-  // Speed profile (true identified axle-Pacejka fractions)
-  double grip_scale       = 0.90;  // [-]   lateral grip fraction of true identified Pacejka model
-  double brake_grip_scale = 0.95;  // [-]   braking grip fraction (with adaptive bias + sharper 4-wheel ABS)
+  // Speed profile (aligned with validated v4.4.3 parameters.param.yaml & constants.param.yaml)
+  double grip_scale       = 0.795; // [-]   lateral grip fraction of true identified Pacejka model
+  double brake_grip_scale = 0.928; // [-]   braking grip fraction (with adaptive bias + sharper 4-wheel ABS)
   double traction_scale   = 0.98;  // [-]   rear traction grip fraction used by the speed profile
   double v_max            = 88.0;  // [m/s] absolute speed cap
 
@@ -40,11 +40,11 @@ struct ControllerParams {
 
   // Lateral Nonlinear RTI-MPC parameters
   bool   use_mpc           = true;   // [-]     true = Nonlinear RTI-MPC, false = fallback PID
-  double mpc_w_ey          = 20.0;   // [1/m^2] MPC lateral path error weight
-  double mpc_w_course      = 32.0;   // [1/rad^2] MPC course-angle error (e_psi + vy/vx) weight
-  double mpc_w_yaw         = 3.0;    // [s^2/rad^2] MPC yaw-rate tracking weight
-  double mpc_w_du          = 45.0;   // [1/rad^2] MPC steering-rate smoothness weight
-  double mpc_alpha_r_limit = 0.088;  // [rad]   ~5.0 deg max rear slip constraint (Pacejka peaks at 6.06 deg)
+  double mpc_w_ey          = 5.18;   // [1/m^2] MPC lateral path error weight
+  double mpc_w_course      = 14.58;  // [1/rad^2] MPC course-angle error (e_psi + vy/vx) weight
+  double mpc_w_yaw         = 20.0;   // [s^2/rad^2] MPC yaw-rate tracking weight
+  double mpc_w_du          = 61.0;   // [1/rad^2] MPC steering-rate smoothness weight
+  double mpc_alpha_r_limit = 0.0945; // [rad]   ~5.4 deg max rear slip constraint (Pacejka peaks at 6.06 deg)
   double mpc_alpha_f_limit = 0.155;  // [rad]   ~8.9 deg max front slip constraint (prevents slow-corner plowing)
   double mpc_border_margin = 1.05;   // [m]     CoG clearance from white lines (0.803m half-track + 0.25m buffer)
   double steer_delay_s     = 0.052;  // [s]     46 ms actuator delay + ~6 ms ROS transport latency
@@ -103,7 +103,7 @@ struct ControllerParams {
   double downshift_margin_corner = 1100.0;
   double shift_cooldown          = 0.35;
 
-  bool use_csv_speed      = false;
+  bool use_csv_speed      = true;
 };
 
 struct VehicleModel {
@@ -114,7 +114,7 @@ struct VehicleModel {
   double track_f = 1.6059;
   double track_r = 1.5105;
   double rho     = 1.225, CdA = 1.194, ClfA = 2.038, ClrA = 1.736;
-  double c2      = 0.7313;
+  double c2      = 0.731325;
   double Rw      = 0.3109;
   double Rw_f    = 0.3103;
   double T_eb    = -30.0;
@@ -123,8 +123,8 @@ struct VehicleModel {
   double k_us    = -0.000508;
   std::array<double, 6> G{8.6894, 6.4416, 4.9733, 4.0048, 3.355, 2.9188};
 
-  // Telemetry-identified axle-level Pacejka model (includes roll load transfer across axle)
-  double Iz    = 1326.3;
+  // Telemetry-identified axle-level Pacejka model (aligned with constants.param.yaml)
+  double Iz    = 1326.0;
   double Bf = 13.013, Cf = 1.623, df0 = 1.770, df1 = -0.306;
   double Br = 11.081, Cr = 1.817, dr0 = 1.620, dr1 = -0.242;
   // Legacy single-tyre parameters kept for YAML compatibility
@@ -144,6 +144,8 @@ struct VehicleState {
   int gear = 1;
   double wheel_fl = 0, wheel_fr = 0;
   double wheel_rl = 0, wheel_rr = 0;
+  bool   has_front_wheels = true;
+  bool   has_rear_wheels  = true;
   double brake_p_fl = 0, brake_p_fr = 0;
   double brake_p_rl = 0, brake_p_rr = 0;
   bool   track_limit_any = false;
@@ -274,7 +276,8 @@ class RacingController {
   double last_valid_rpm_ = 0.0;
   int    last_valid_gear_ = 1;
   int    fault_count_ = 0;
-  bool SanitizeInput(const VehicleState& raw, VehicleState& out);
+  bool SanitizeInput(const VehicleState& raw, VehicleState& out,
+                     bool* raw_ax_bad = nullptr, bool* raw_bp_bad = nullptr);
   bool ScrubInternalStates();
   void RecoverFromFault();
   Command FinalizeCommand(Command cmd, double vx);
@@ -289,7 +292,7 @@ class RacingController {
   static double AxDriveMax(const ControllerParams& p, const VehicleModel& vm, double v);
   static double EngineTorque(double pedal, double rpm);
   static double PedalForTorque(double T, double rpm);
-  int    SelectGear(const VehicleState& st, double dt, bool braking, double ay_abs);
+  int    SelectGear(const VehicleState& st, double dt, bool braking, double ay_abs, double vx);
 };
 
 }  // namespace control

@@ -53,7 +53,7 @@ void LateralMpc::ResetToSteer(double u) {
 double LateralMpc::DelayedCommand(double td) const {
   double age = 0.0;
   for (int i = MpcConfig::kDelayHist - 1; i >= 0; --i) {
-    age += std::max(dt_hist_[i], 0.002);
+    age += std::clamp(dt_hist_[i], 1e-4, 0.15);
     if (age >= td) return u_hist_[i];
   }
   return u_hist_[0];
@@ -196,7 +196,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
 
   if (!initialized_) {
     u_hist_.fill(ff_now);
-    dt_hist_.fill(dt_ctrl > 1e-4 ? std::clamp(dt_ctrl, 0.002, 0.05) : 0.01);
+    dt_hist_.fill(dt_ctrl > 1e-4 ? std::clamp(dt_ctrl, 1e-4, 0.15) : 0.01);
     u_plan_.fill(ff_now);
     z_admm_prev_.fill(0.0);
     y_admm_prev_.fill(0.0);
@@ -205,11 +205,14 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
     initialized_ = true;
   }
 
+  // Zero-elapsed-time guard (MPC-6): hold previous steering command without perturbing delay history or rates.
+  if (dt_ctrl <= 1e-4) {
+    return MpcResult{u_prev_, ff_now, st.e_y, 0.0, 0.0, 0, w_em_hold_, true, false};
+  }
+
   // v4.4: the newest history command (issued at the previous step) has been held for the interval that
   // just elapsed (dt_ctrl), not for the previous one: re-pair it before the Smith-predictor rollout.
-  if (dt_ctrl > 1e-4) {
-    dt_hist_[MpcConfig::kDelayHist - 1] = std::clamp(dt_ctrl, 0.002, 0.05);
-  }
+  dt_hist_[MpcConfig::kDelayHist - 1] = std::clamp(dt_ctrl, 1e-4, 0.15);
 
   auto push_delay_hist = [&](double u_val, double dt_val) {
     if (dt_val <= 1e-4) return;
@@ -218,7 +221,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       dt_hist_[i] = dt_hist_[i + 1];
     }
     u_hist_[MpcConfig::kDelayHist - 1] = u_val;
-    dt_hist_[MpcConfig::kDelayHist - 1] = std::clamp(dt_val, 0.002, 0.05);
+    dt_hist_[MpcConfig::kDelayHist - 1] = std::clamp(dt_val, 1e-4, 0.15);
   };
 
   // Low-speed kinematic + preview law during standing start.
@@ -230,17 +233,17 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
     low_speed_mode_ = true;
   }
   if (low_speed_mode_) {
-    const double du_kin = (dt_ctrl > 1e-4) ? cfg.steer_rate_max * dt_ctrl : 0.0;
+    // Decay override hold even below 8 m/s so it never stays latched until the car speeds back up (MPC-4).
+    w_em_hold_ = std::max(0.0, w_em_hold_ - dt_ctrl / 0.35);
+    const double du_kin = cfg.steer_rate_max * dt_ctrl;
     double u_kin = std::clamp(
         geom.L * hp0.kappa - 0.18 * st.e_y - 0.55 * st.e_psi, -cfg.steer_max, cfg.steer_max);
     u_kin = std::clamp(u_kin, u_prev_ - du_kin, u_prev_ + du_kin);
-    if (dt_ctrl > 1e-4) {
-      push_delay_hist(u_kin, dt_ctrl);
-      u_plan_.fill(u_kin);
-      admm_warm_valid_ = false;
-      u_prev_ = u_kin;
-    }
-    return MpcResult{u_kin, ff_now, st.e_y, 0.0, 0.0, 0, 0.0};
+    push_delay_hist(u_kin, dt_ctrl);
+    u_plan_.fill(u_kin);
+    admm_warm_valid_ = false;
+    u_prev_ = u_kin;
+    return MpcResult{u_kin, ff_now, st.e_y, 0.0, 0.0, 0, w_em_hold_, true, false};
   }
 
   // Compute real rear slip angle early so recovery damping/ey-clamping can prevent post-override full-lock reversals
@@ -273,7 +276,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       int start_idx = MpcConfig::kDelayHist - 1;
       double first_dt = 0.0;
       for (int i = MpcConfig::kDelayHist - 1; i >= 0; --i) {
-        const double seg = std::max(dt_hist_[i], 0.002);
+        const double seg = std::clamp(dt_hist_[i], 1e-4, 0.15);
         if (seg >= rem) {
           start_idx = i;
           first_dt = rem;
@@ -284,17 +287,24 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
         start_idx = i;
         first_dt = seg;
       }
-      // Integrate forward in chronological order from start_idx .. kDelayHist-1
-      for (int i = start_idx; i < MpcConfig::kDelayHist; ++i) {
-        const double dt_d = (i == start_idx) ? first_dt : std::max(dt_hist_[i], 0.002);
-        if (dt_d < 1e-5) continue;
+      auto integrate_delay_step = [&](double u_d, double dt_d) {
+        if (dt_d < 1e-5) return;
         MpcHorizonPoint hpd{};
         query(s_hat, hpd);
-        x_hat = IntegrateRK2(x_hat, u_hist_[i], 0.5 * dt_d, vx_hat, st.ax, hpd.kappa);
-        x_hat = IntegrateRK2(x_hat, u_hist_[i], 0.5 * dt_d, vx_hat, st.ax, hpd.kappa);
+        x_hat = IntegrateRK2(x_hat, u_d, 0.5 * dt_d, vx_hat, st.ax, hpd.kappa);
+        x_hat = IntegrateRK2(x_hat, u_d, 0.5 * dt_d, vx_hat, st.ax, hpd.kappa);
         const double metric = 1.0 / std::clamp(1.0 - hpd.kappa * x_hat[0], 0.5, 1.5);
         s_hat += (vx_hat * std::cos(x_hat[1]) - x_hat[2] * std::sin(x_hat[1])) * metric * dt_d;
         vx_hat = std::max(vx_hat + st.ax * dt_d, 7.5);
+      };
+      // If td exceeds total buffered history (e.g. >1.2 kHz), cover uncovered tail using u_hist_[0] (MPC-5).
+      if (rem > 1e-5) {
+        integrate_delay_step(u_hist_[0], rem);
+      }
+      // Integrate forward in chronological order from start_idx .. kDelayHist-1
+      for (int i = start_idx; i < MpcConfig::kDelayHist; ++i) {
+        const double dt_d = (i == start_idx) ? first_dt : std::clamp(dt_hist_[i], 1e-4, 0.15);
+        integrate_delay_step(u_hist_[i], dt_d);
       }
     }
   }
@@ -322,11 +332,11 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
   }
 
   // High-speed damping (1.0x below 28 m/s -> 2.4x at 73 m/s) suppresses the 3.8-4.0 Hz lateral oscillation!
-  const double dt_eff = (dt_ctrl > 1e-4) ? std::clamp(dt_ctrl, 0.004, 0.040) : 0.010;
+  const double dt_eff = std::clamp(dt_ctrl, 0.001, 0.100);
   const double v_damp = 1.0 + 1.4 * std::clamp((vx_hat - 28.0) / 45.0, 0.0, 1.0);
   const double w_du_eff = cfg.w_du * v_damp;
   const double w_d2u_eff = cfg.w_d2u * v_damp;
-  const double du_max_0 = cfg.steer_rate_max * std::clamp(dt_eff * 1.5, 0.010, 0.040);
+  const double du_max_0 = cfg.steer_rate_max * std::clamp(dt_eff * 1.5, 0.005, 0.080);
   const double du_max_k = cfg.steer_rate_max * cfg.dt_mpc;
 
   // Construct a closed-loop stabilized warm-start u_bar along the horizon (prevents open-loop
@@ -380,16 +390,23 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
   VecM y_admm = VecM::Zero();
   bool admm_warm = false;
   if (admm_warm_valid_) {
-    // Inter-sample ADMM warm-start (shift each N-block by 1 step; v4.4: no shift when no time elapsed,
-    // the stored arrays were not re-saved in that case -> avoids a double shift)
-    const int sh = (dt_ctrl > 1e-4) ? 1 : 0;
-    for (int blk = 0; blk < 4; ++blk) {
+    // Inter-sample ADMM warm-start: Blocks 0, 2, 3 shift uniformly by sh=1; Block 1 row N+0 is absolute
+    // steering u_0 (unlike rows N+k, k>=1 which are increments du_k), so initialize z(N+0) from u_0 (MPC-2).
+    const int sh = 1;
+    for (int blk : {0, 2, 3}) {
       const int base = blk * N;
       for (int k = 0; k < N; ++k) {
         const int src = std::min(k + sh, N - 1);
         z_admm(base + k) = z_admm_prev_[base + src];
         y_admm(base + k) = y_admm_prev_[base + src];
       }
+    }
+    z_admm(N + 0) = z_admm_prev_[sh];
+    y_admm(N + 0) = 0.0;
+    for (int k = 1; k < N; ++k) {
+      const int src = std::min(k + sh, N - 1);
+      z_admm(N + k) = z_admm_prev_[N + src];
+      y_admm(N + k) = y_admm_prev_[N + src];
     }
     admm_warm = true;
   }
@@ -619,8 +636,9 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
         H.noalias() += w_d2u_eff * (rj.transpose() * rj);
       }
 
-      // Hard steering angle saturation + RTI trust-region + front slip-angle anti-understeer bound
-      // Only limits into-corner over-steering (plowing > ~9 deg); relaxes when rear slip grows so countersteer is never blocked!
+      // Hard steering angle saturation + RTI trust-region + rate-consistent front slip anti-understeer bound (MPC-1).
+      // Keeping [lo_k, hi_k] strictly inside the forward/neighbor rate-reachable tube prevents QP infeasibility
+      // and avoids silently dropping the anti-understeer unwind under deep front slip.
       const double vx_k = std::max(hpts[k].vx_ref, 7.5);
       const double theta_f_k = std::atan2(x_bar[k][2] + geom.lf * x_bar[k][3], vx_k);
       const double ar_k_abs = std::abs(std::atan2(x_bar[k][2] - geom.lr * x_bar[k][3], vx_k));
@@ -629,14 +647,24 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       const double u_hi_af = theta_f_k + af_lim;
       double lo_k = std::max(-cfg.steer_max, u_bar[k] - 0.08);
       double hi_k = std::min(+cfg.steer_max, u_bar[k] + 0.08);
-      if (u_lo_af < hi_k - 0.02) lo_k = std::max(lo_k, u_lo_af);
-      if (u_hi_af > lo_k + 0.02) hi_k = std::min(hi_k, u_hi_af);
+      const double r_lo = (k == 0) ? (u_prev_ - du_max_0) : (lb(k - 1) - du_max_k);
+      const double r_hi = (k == 0) ? (u_prev_ + du_max_0) : (ub(k - 1) + du_max_k);
+      const double feas_lo = std::clamp(std::max(lo_k, r_lo), -cfg.steer_max, cfg.steer_max);
+      const double feas_hi = std::clamp(std::min(hi_k, r_hi), -cfg.steer_max, cfg.steer_max);
+      if (feas_lo <= feas_hi) {
+        lo_k = std::max(lo_k, std::min(u_lo_af, feas_hi));
+        hi_k = std::min(hi_k, std::max(u_hi_af, feas_lo));
+        if (lo_k > hi_k) {
+          lo_k = feas_lo;
+          hi_k = feas_hi;
+        }
+      }
       C_admm(k, k) = 1.0;
       lb(k) = lo_k;
       ub(k) = hi_k;
     }
 
-    // e) Solve Condensed QP with Over-Relaxed OSQP-ADMM + Exact Soft-Constraint Proximal Operator
+    // e) Solve Condensed QP with Over-Relaxed OSQP-ADMM + Soft-Penalty Proximal Operator
     constexpr double rho = 30.0;
     constexpr double alpha_rel = 1.6;
     const MatN K_mat = H + rho * (C_admm.transpose() * C_admm);
@@ -654,13 +682,15 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
     }
 
     const int n_admm = std::clamp(cfg.admm_iters, 10, 80);
+    VecM z_old_vec = z_admm;
     for (int it = 0; it < n_admm; ++it) {
       const VecN rhs = -g_q + C_admm.transpose() * (rho * z_admm - y_admm);
       u_sol = llt.solve(rhs);
 
       const VecM Cu = C_admm * u_sol;
-      double r_prim = 0.0, r_dual = 0.0;
+      double r_prim = 0.0;
       const bool chk = ((it + 1) % 5 == 0) && (it >= 9);
+      if (chk) z_old_vec = z_admm;
       for (int i = 0; i < M; ++i) {
         const double z_old = z_admm(i);
         const double w_i = alpha_rel * Cu(i) + (1.0 - alpha_rel) * z_old;
@@ -678,13 +708,16 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
         y_admm(i) += rho * (w_i - z_new);
         if (chk) {
           r_prim = std::max(r_prim, std::abs(Cu(i) - z_new));
-          r_dual = std::max(r_dual, std::abs(z_new - z_old));
         }
       }
       ++total_admm_iters;
-      if (chk && r_prim < 2e-4 && r_dual < 2e-4) {
-        qp_converged = true;
-        break;
+      if (chk) {
+        // KKT dual residual in decision-variable space: ||rho * C^T (z^{k+1} - z^k)||_inf (MPC-3).
+        const double r_dual_kkt = (rho * (C_admm.transpose() * (z_admm - z_old_vec))).lpNorm<Eigen::Infinity>();
+        if (r_prim < 2e-4 && r_dual_kkt < 5e-3) {
+          qp_converged = true;
+          break;
+        }
       }
     }
     if (!AllFinite(u_sol.data(), N)) {
@@ -692,8 +725,14 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       break;
     }
 
+    // Project RTI iterate back onto hard steering & rate constraints before the next rollout (MPC-1).
+    double u_rt_prev = u_prev_;
     for (int k = 0; k < N; ++k) {
-      u_bar[k] = std::clamp(u_sol(k), -cfg.steer_max, cfg.steer_max);
+      const double lim = (k == 0) ? du_max_0 : du_max_k;
+      double uk = std::clamp(u_sol(k), -cfg.steer_max, cfg.steer_max);
+      uk = std::clamp(uk, u_rt_prev - lim, u_rt_prev + lim);
+      u_bar[k] = std::clamp(uk, -cfg.steer_max, cfg.steer_max);
+      u_rt_prev = u_bar[k];
     }
   }
 

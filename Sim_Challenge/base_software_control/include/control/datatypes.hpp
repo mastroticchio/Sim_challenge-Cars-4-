@@ -89,7 +89,7 @@ inline std::string ExpandHome(const std::string &t_path) {
 /// v4.4.2: ILC start-up file. Lines starting with '#' are comments; "# track_length=<m>" and
 /// "# racing_line=<file name>" (v4.4.3) are parsed when present.
 /// The remaining numbers (comma / whitespace / newline separated) are the per-bin ILC multipliers.
-/// Returns false if the file cannot be opened or holds no finite value.
+/// Returns false if the file cannot be opened, contains any non-numeric/non-finite token, or holds no value.
 inline bool LoadIlcInitFile(const std::string &path, std::vector<double> &scale, double &track_length,
                             std::string *racing_line = nullptr) {
   scale.clear();
@@ -99,25 +99,45 @@ inline bool LoadIlcInitFile(const std::string &path, std::vector<double> &scale,
   if (!f.is_open()) return false;
   std::string line;
   while (std::getline(f, line)) {
-    if (line.empty()) continue;
-    if (line[0] == '#') {
-      const auto kr = line.find("racing_line=");
-      if (racing_line && kr != std::string::npos) {
-        *racing_line = line.substr(kr + 12);
-        while (!racing_line->empty() && std::isspace(static_cast<unsigned char>(racing_line->back()))) racing_line->pop_back();
+    const auto first = line.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) continue;
+    if (line[first] == '#') {
+      const auto kr = line.find("racing_line=", first);
+      if (racing_line && racing_line->empty() && kr != std::string::npos) {
+        std::string val = line.substr(kr + 12);
+        const auto v0 = val.find_first_not_of(" \t");
+        if (v0 != std::string::npos) {
+          val = val.substr(v0);
+          const auto v1 = val.find_first_of(" \t\r\n#");
+          if (v1 != std::string::npos) val.resize(v1);
+          const auto slash = val.find_last_of("/\\");
+          *racing_line = (slash != std::string::npos) ? val.substr(slash + 1) : val;
+        }
       }
-      const auto k = line.find("track_length=");
+      const auto k = line.find("track_length=", first);
       if (k != std::string::npos) {
-        try { track_length = std::stod(line.substr(k + 13)); } catch (...) {}
+        const std::string lstr = line.substr(k + 13);
+        char *end = nullptr;
+        const double tl = std::strtod(lstr.c_str(), &end);
+        if (end != lstr.c_str() && std::isfinite(tl) && tl > 0.0) {
+          track_length = tl;
+        }
       }
       continue;
     }
     for (char &c : line) if (c == ',' || c == ';') c = ' ';
     std::istringstream is(line);
-    double v;
-    while (is >> v) scale.push_back(v);
+    std::string tok;
+    while (is >> tok) {
+      char *end = nullptr;
+      const double v = std::strtod(tok.c_str(), &end);
+      if (end == tok.c_str() || *end != '\0' || !std::isfinite(v)) {
+        scale.clear();
+        return false;
+      }
+      scale.push_back(v);
+    }
   }
-  for (double v : scale) if (!std::isfinite(v)) return false;
   return !scale.empty();
 }
 

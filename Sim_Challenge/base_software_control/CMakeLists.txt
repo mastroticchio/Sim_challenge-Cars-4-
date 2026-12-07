@@ -40,10 +40,6 @@ ament_auto_add_executable(control_exe
   src/control_executor.cpp
 )
 
-if(DEFINED ENV{CAR_NAME})
-  set(CAR_NAME $ENV{CAR_NAME})
-endif()
-
 # Install param/ and launch/ without editor backups and Windows Zone.Identifier streams.
 install(DIRECTORY param launch
   DESTINATION share/${PROJECT_NAME}

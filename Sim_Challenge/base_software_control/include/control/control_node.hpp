@@ -4,6 +4,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -49,6 +50,7 @@ class ControlNode : public rclcpp::Node {
   void SimOutCbk(const custom_msgs::msg::SimOut::SharedPtr msg);
   custom_msgs::msg::SimOut::SharedPtr sim_out_msg_{nullptr};
   SteadyClock::time_point sim_out_rx_time_{};
+  std::uint64_t sim_out_seq_{0};
   std::mutex sim_out_msg_mutex_;
 
   rclcpp::Clock::SharedPtr clock_ = get_clock();
@@ -63,12 +65,14 @@ class ControlNode : public rclcpp::Node {
   std::atomic<bool> params_dirty_{false};
   bool params_initialized_{false};
   std::uint32_t logged_profile_version_{0};
+  std::uint32_t rebuild_base_version_{0};
   bool profile_rebuild_requested_{false};
 
   // Staleness / duplicate detection
   double last_stamp_seen_{-1.0};
   SteadyClock::time_point last_stamp_change_{};
   double last_stamp_processed_{-1.0};
+  std::uint64_t last_seq_processed_{0};
   bool have_last_cmd_{false};
   custom_msgs::msg::SimIn last_out_{};
   bool in_failsafe_{false};

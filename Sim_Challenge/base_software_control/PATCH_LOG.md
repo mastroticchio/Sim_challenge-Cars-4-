@@ -4,6 +4,22 @@ Registro cronologico e incrementale di tutte le patch, correzioni e migliorie ap
 
 ---
 
+## v4.4.4 — 2026-12-07 (Audit Multi-Agente Neon & Fix Criticità Logiche)
+
+**Motivazione**: revisione completa della logica di controllo tramite 4 auditor specializzati (`MPC-1..6`, `PROF-1..5`, `LON-1..9`, `ROS-1..6`) su tutti i moduli principali di `base_software_control`, raccolta in `Critical Issues Report.md` e risolta preservando il tuning validato CMA-ES `v4.4.3`.
+
+### Modifiche implementate
+- **MPC & Solver (`src/lateral_mpc.cpp`, `include/control/lateral_mpc.hpp`)**: proiezione *rate-reachable* forward/backward per `alpha_f` e `u_bar` tra passaggi RTI (`MPC-1`), fix dell'indice di shift ADMM sul blocco 1 (`MPC-2`), residuo KKT duale scalato con `C_admm^T` (`MPC-3`), decadimento esponenziale di `w_em_hold_` a bassa velocità (`MPC-4`), integrazione completa della coda temporale e range `dt` rilassato nel Smith predictor (`MPC-5`), guardia `dt_ctrl <= 1e-4` (`MPC-6`).
+- **Profiler, Geometria & ILC (`src/racing_controller.cpp`, `include/control/datatypes.hpp`)**: gating `ilc_visited_[b] && ilc_visited_[b1]` sugli step-up ILC (`PROF-1`), fallback globale e rifiuto atomico su bordi pista corrotti in `LoadTrackBorders()` (`PROF-2`), normalizzazione wrap di `s` e indici bin difensivi (`PROF-3`), `LoadTrack()` con `kNominalDs` isolato da mutazioni di stato (`PROF-4`), parsing rigoroso header e token numerici `std::strtod` in `LoadIlcInitFile()` (`PROF-5`).
+- **Controllo Longitudinale & Sicurezza (`include/control/racing_controller.hpp`, `src/racing_controller.cpp`)**: flag `has_front_wheels`/`has_rear_wheels` per mantenere attivo ABS/bias adapt anche a bloccaggio 100% (`LON-1`), `SelectGear()` basato anche su `rpm_ground` da `vx` con resync timeout (`LON-2`), anti-windup `int_lon_` post-allocazione (`LON-3`), inclusione dei limiti idraulici `Ff_hw_max`/`Fr_hw_max` e banda `5..8 m/s^2` su `bias_adapt_` (`LON-4`), guardia retromarcia `vx < -0.5` (`LON-5`), filtraggio `rw_f_est_` simmetrico intorno a `veh.Rw_f` (`LON-6`), punto fisso a 2 iterazioni su `a_lt` in TC (`LON-7`), reset completo prima di `SanitizeInput()` al riavvio simulazione (`LON-8`), pairing e clamp delle pressioni freno con blocco `brake_eff_` su sensori sostituiti (`LON-9`).
+- **Wrapper ROS 2, Parametri & Packaging (`include/control/control_node.hpp`, `src/control_node.cpp`, `CMakeLists.txt`, `package.xml`)**: allineamento completo dei default C++ ai file YAML (`ROS-1`), verifica obbligatoria metadata `racing_line=` / `track_length=` (`ROS-2`), gestione `params_dirty_` e `rebuild_base_version_` (`ROS-3`), deduplica basata su sequenza quando `stamp == 0` (`ROS-4`), controlli incrociati in `ValidateParameters()` e vincoli fisici di avvio (`ROS-5`), nome nodo `"base_software_control"`, pub/sub posticipati a fine costruttore, pulizia `CMakeLists.txt` e dipendenze `package.xml` (`ROS-6`).
+
+### Validazione
+- Check coerenza YAML/C++: **97/97 chiavi dichiarate, 0 discrepanze**; `g++ -Wall -Wextra -Wpedantic -Werror`: **0 warning**; `colcon build` ROS 2 Jazzy (`-Werror`): **OK (`28.9 s`)**.
+- Testbed chiuso 500 Hz (`traj_filo5.csv` + `ilc_init_traj_filo5.csv`, `REAL_GEARBOX=1`, 6 giri): `nom` **105.456 s**, `izb` **105.454 s**, `izh` **105.456 s**, `g97` **105.624 s** — **0 testacoda e 0 track-limit touch in tutti e 4 gli scenari**.
+
+---
+
 ## v4.4.3 — 2026-12-07 (ILC iniziale da traj_filo5, controllo nome linea, rimozione terminologia "corridor")
 
 **Motivazione**: run `run_20261207_192443` su `traj_filo5` (pesi CMA v4.4.1, `grip_scale 0.795`, v4.4.2): **18 giri, 0 testacoda**, |β| max 3.9°, tutti i giri tra **105.41 e 105.56 s** già dal 1° (miglior giro: lap 4, **1:45.408**). Il replay mostra che all'avvio il nodo aveva accettato il file ILC di `traj_filo2`: le due linee differiscono di 0.12 m in lunghezza (5212.63 vs 5212.75 m), il controllo sulla sola lunghezza non le distingue (replay con quel file: errore pedale 0.015; senza: 0.217).
