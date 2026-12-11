@@ -4,6 +4,23 @@ Registro cronologico e incrementale di tutte le patch, correzioni e migliorie ap
 
 ---
 
+## v4.5-M1-clean — 2026-12-11 (Identificazione grey-box strutturata `idpipe`, MPC 7-stati con rilassamento gomme e semplificazione codebase)
+
+**In pista (`traj_filo5.csv`, simulatore reale Yas Marina)**:
+- **`grip_scale = 0.90`** (`run_20261211_074341.csv`, 5 giri): miglior giro **`104.554 s` (`1'44.55''`)**, giri lanciati `104.580 / 104.560 / 104.554 s` (`σ = 0.011 s`), **0 testacoda**, **0.000% track limits**, oscillazione sterzo 3.5–5.5 Hz **`0.60 mrad`** vs `2.09 mrad` della baseline `v4.4.5` (`run_20261207_230744.csv`, `105.372 s`) → **`-0.818 s/giro`** e **oscillazione ridotta di 3.5×**.
+- **Sweep live `grip_scale`** (`run_20261211_082802.csv`, 7 giri, tutti `0` testacoda e `0.000%` track limits): `0.93` → **`104.092 s`** (`0.66 mrad`), `0.95` → **`103.860 s`** (`0.73 mrad`), `0.97` → **`103.728 s`** (`0.73 mrad`, `-1.644 s` sulla `v4.4.5`). Fissato **`grip_scale: 0.90`** di default in YAML per mantenere margine di sicurezza rispetto a possibili variazioni di attrito/meteo in gara.
+
+**Motivazione**:
+- La campagna di identificazione ad anello aperto sul simulatore reale (`idcampaign_20261210_204745.csv`, 44 manovre, 2.54M campioni a 500 Hz) ha mostrato che il modello grey-box con rilassamento gomme (`Iz = 772.5 kg·m²`, `σf = 0.470 m`, `σr = 0.385 m`, Pacejka Stage 03+05, `steer_delay = 52 ms`, `steer_tau = 16 ms`) abbatte l'errore di fase FRF `δ → r` da **30.8° a 5.7°** e l'errore di predizione a 1 s del **42–52%**.
+- Nel confronto A/B controllato, un approccio Black-Box puro (`M2`) è stato scartato in open-loop (50% errore FRF e segno errato oltre picco) e un residuo Hybrid (`M3`) è stato scartato in closed-loop (`run_20261211_080448.csv`: 6–7 spin, `9.88 mrad` per Jacobiani locali non regolarizzati).
+
+**Modifiche principali**:
+- **`LateralMpc` 7-stati** (`include/control/lateral_mpc.hpp`, `src/lateral_mpc.cpp`): stati `[e_y, e_psi, v_y, r, delta, Fyf, Fyr]` con aggiornamento esponenziale esatto del rilassamento gomme, osservatori interni `Fyf_est_/Fyr_est_`, Jacobiani analitici `7×7` a 4 substep Crank-Nicolson (`10 ms`). Rimossi `kCmono = 1.32`, `comb_scale` euristico e damping artificiale `v_damp`.
+- **Semplificazione codebase** (`racing_controller.*`, `control_node.*`, `datatypes.hpp`, `param/*.yaml`): rimossi il fallback PID laterale, l'intero blocco ILC (`LoadIlcInitFile`, bin 20 m) e il thread asincrono di rebuild profilo (~450 righe rimosse; `parameters.param.yaml` ridotto da 61 a 49 parametri). Pesi MPC puliti (`w_ey 5.0`, `w_course 14.0`, `w_yaw 10.0`, `w_du 25.0`).
+- **Backup baseline `v4.4.5`**: salvato fuori workspace in `~/sim_challenge/backups/control/control_backup_v445_20261211` con `COLCON_IGNORE`.
+
+---
+
 ## v4.4.5 — 2026-12-07 (Revisione dei fix v4.4.4 con A/B sul testbed: ripristinati LON-3 lato trazione e LON-7)
 
 **In pista**: secondo giro **1:45.42** (prova dell'utente su `traj_filo5` con ILC iniziale; nessun log registrato), contro 1:45.41 della v4.4.3: nessuna regressione.

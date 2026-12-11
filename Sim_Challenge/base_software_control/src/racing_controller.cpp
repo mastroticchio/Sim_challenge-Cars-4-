@@ -14,7 +14,6 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kGeomSpan = 1.0;         // [m] half baseline for heading / curvature
 constexpr double kBrakeDeadband = 300.0;  // [N] ~0.4 m/s^2 between pedal and brakes
 
-// v4.4: closed-form wrap (the old while-loops never terminated on +-Inf).
 double WrapAngle(double a) {
   if (!std::isfinite(a)) return 0.0;
   return std::remainder(a, 2.0 * kPi);
@@ -216,73 +215,8 @@ double RacingController::Interp(const std::vector<double>& f, double s) const {
   return (1.0 - w) * f[i0] + w * f[Wrap(static_cast<long>(i0) + 1)];
 }
 
-void RacingController::ResetIlcLapStats() {
-  const std::size_t nb = ilc_scale_.size();
-  ilc_max_ar_.assign(nb, 0.0);
-  ilc_max_af_.assign(nb, 0.0);
-  ilc_max_ey_.assign(nb, 0.0);
-  ilc_max_sbf_.assign(nb, 0.0);
-  ilc_offtrack_.assign(nb, 0);
-  ilc_visited_.assign(nb, 0);
-}
-
-void RacingController::UpdateIlcOnLapComplete() {
-  const std::size_t nb = ilc_scale_.size();
-  if (nb < 5) return;
-  std::size_t visited = 0;
-  for (uint8_t v : ilc_visited_) visited += (v != 0);
-  if (visited < static_cast<std::size_t>(0.80 * static_cast<double>(nb))) {
-    ResetIlcLapStats();
-    return;
-  }
-  ++ilc_lap_count_;
-  if (params.ilc_enable) {
-    // v4.4: preallocated buffer (no heap allocation in the control thread at the lap boundary)
-    if (ilc_next_buf_.size() != nb) ilc_next_buf_.resize(nb);
-    std::vector<double>& next_scale = ilc_next_buf_;
-    std::copy(ilc_scale_.begin(), ilc_scale_.end(), next_scale.begin());
-    for (std::size_t b = 0; b < nb; ++b) {
-      // Evaluate max over [b, b+1] (20 m downstream) so braking/entry adapts ahead of corner apex
-      const std::size_t b1 = (b + 1) % nb;
-      const double ar  = std::max(ilc_max_ar_[b],  ilc_max_ar_[b1]);
-      const double af  = std::max(ilc_max_af_[b],  ilc_max_af_[b1]);
-      const double ey  = std::max(ilc_max_ey_[b],  ilc_max_ey_[b1]);
-      const double sbf = std::max(ilc_max_sbf_[b], ilc_max_sbf_[b1]);
-      const bool off   = (ilc_offtrack_[b] != 0) || (ilc_offtrack_[b1] != 0);
-
-      const bool both_visited = (ilc_visited_[b] != 0) && (ilc_visited_[b1] != 0);
-      double delta = 0.0;
-      if (off || ar > 0.105 || ey > 1.15) {
-        delta = -1.5 * params.ilc_step_down;
-      } else if (ar > 0.090 || ey > 0.90) {
-        delta = -params.ilc_step_down;
-      } else if (both_visited && ar < 0.078 && af < 0.135 && ey < 0.72 && sbf < 0.18) {
-        const double m_ar = std::clamp((0.078 - ar) / 0.042, 0.25, 1.0);
-        delta = +params.ilc_step_up * m_ar;
-      }
-      next_scale[b] = std::clamp(ilc_scale_[b] + delta, 0.85, params.ilc_max_scale);
-    }
-    // Conservative circular [0.25, 0.50, 0.25] spatial smoothing: never pull a near-limit corner bin upward
-    for (std::size_t b = 0; b < nb; ++b) {
-      const std::size_t bm = (b + nb - 1) % nb;
-      const std::size_t bp = (b + 1) % nb;
-      const double sm = 0.25 * next_scale[bm] + 0.50 * next_scale[b] + 0.25 * next_scale[bp];
-      ilc_scale_[b] = std::clamp(std::min(sm, next_scale[b] + 0.004), 0.85, params.ilc_max_scale);
-    }
-    LaunchAsyncProfileRebuild();
-  }
-  ResetIlcLapStats();
-}
-
-RacingController::~RacingController() {
-  if (profile_worker_.joinable()) {
-    profile_worker_.join();
-  }
-}
-
 void RacingController::ResetStates() {
   mpc_.Reset();
-  int_lat_ = 0.0;
   int_lon_ = 0.0;
   tc_int_ = 0.0;
   abs_int_.fill(0.0);
@@ -296,7 +230,7 @@ void RacingController::ResetStates() {
   brake_eff_ = 1.0;
   rw_f_est_ = veh.Rw_f;
   rw_f_init_ = false;
-  rw_r_est_ = 0.3095;
+  rw_r_est_ = veh.Rw;
   rw_r_init_ = false;
   last_pedal_cmd_ = 0.0;
   last_valid_steer_ = 0.0;
@@ -307,40 +241,17 @@ void RacingController::ResetStates() {
   gear_cmd_ = 0;
   have_prev_ = false;
   prev_t_sim_ = 0.0;
-  prev_s_ = -1.0;
   localised_ = false;
-  ilc_lap_count_ = 0;
-  if (!ilc_scale_.empty()) {
-    // v4.4: the active profile was built with the learned scale; resetting ilc_scale_ alone left v_prof_
-    // up to 12% faster than the new ILC baseline. Rebuild (asynchronously) when the scale was non-trivial.
-    // v4.4.2: reset to the start-up baseline (ilc_init_, e.g. the best lap of a previous run), not to 1.0.
-    const bool use_init = (ilc_init_.size() == ilc_scale_.size());
-    bool changed = false;
-    for (std::size_t b = 0; b < ilc_scale_.size(); ++b) {
-      const double base = use_init ? ilc_init_[b] : 1.0;
-      changed = changed || std::abs(ilc_scale_[b] - base) > 1e-9;
-      ilc_scale_[b] = base;
-    }
-    const bool learned = changed;
-    ResetIlcLapStats();
-    if (learned) RequestProfileRebuild();
-  }
 }
 
 void RacingController::LoadTrack(const std::vector<double>& x, const std::vector<double>& y,
                                  const std::vector<double>& v) {
   if (x.size() < 10 || x.size() != y.size() || x.size() != v.size())
-    throw std::runtime_error("RacingController: bad racing line (need >= 10 points and equal X/Y/V row sizes, got " +
-                             std::to_string(x.size()) + "/" + std::to_string(y.size()) + "/" +
-                             std::to_string(v.size()) + ")");
+    throw std::runtime_error("RacingController: invalid racing line sizes");
   for (std::size_t i = 0; i < x.size(); ++i) {
     if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !std::isfinite(v[i]))
-      throw std::runtime_error("RacingController: non-finite racing line value at column " + std::to_string(i));
+      throw std::runtime_error("RacingController: non-finite racing line value at index " + std::to_string(i));
   }
-  // The worker reads the track arrays: never rewrite them while it runs.
-  if (profile_worker_.joinable()) profile_worker_.join();
-  profile_busy_.store(false, std::memory_order_release);
-  profile_ready_.store(false, std::memory_order_release);
 
   const std::size_t n_raw = x.size();
   std::vector<double> s_raw(n_raw + 1, 0.0);
@@ -402,21 +313,15 @@ void RacingController::LoadTrack(const std::vector<double>& x, const std::vector
     kappa_[i] = acc / (2 * half_sm + 1);
   }
 
-  // Default generous +-5 m track-limit bounds if LoadTrackBorders is not called
   border_left_.assign(n, +5.0);
   border_right_.assign(n, -5.0);
 
-  // Initialize ILC per-sector speed multipliers (20 m bins)
-  const std::size_t n_ilc = std::max<std::size_t>(10, static_cast<std::size_t>(std::lround(length_ / kIlcBinLen)));
-  ilc_scale_.assign(n_ilc, 1.0);
-  ilc_init_.clear();
-  ilc_snap_buf_.assign(n_ilc, 1.0);
-  ilc_next_buf_.assign(n_ilc, 1.0);
-  ResetIlcLapStats();
-
-  // Sync MPC vehicle geometry & Pacejka model
+  // Sync MPC vehicle parameters
   mpc_.geom = MpcVehicleGeom{veh.m, veh.a, veh.b, veh.L, veh.h, veh.rho, veh.ClfA, veh.ClrA, veh.g};
-  mpc_.cfg.Iz = veh.Iz;
+  mpc_.cfg.Iz        = veh.Iz;
+  mpc_.cfg.sigma_f   = veh.sigma_f;
+  mpc_.cfg.sigma_r   = veh.sigma_r;
+  mpc_.cfg.steer_tau = veh.steer_tau;
   mpc_.cfg.Bf = veh.Bf; mpc_.cfg.Cf = veh.Cf; mpc_.cfg.df0 = veh.df0; mpc_.cfg.df1 = veh.df1;
   mpc_.cfg.Br = veh.Br; mpc_.cfg.Cr = veh.Cr; mpc_.cfg.dr0 = veh.dr0; mpc_.cfg.dr1 = veh.dr1;
 
@@ -480,135 +385,61 @@ bool RacingController::LoadTrackBorders(const std::vector<double>& in_x, const s
   return true;
 }
 
-void RacingController::ComputeProfileBuffers(const ControllerParams& p, const VehicleModel& vm,
-                                             const std::vector<double>& ilc_snap,
-                                             std::vector<double>& vp_out,
-                                             std::vector<double>& ap_out) const {
+void RacingController::BuildSpeedProfile() {
   const std::size_t n = x_.size();
   if (n == 0) return;
-  vp_out.assign(n, 0.0);
-  ap_out.assign(n, 0.0);
+  v_prof_.assign(n, 0.0);
+  a_prof_.assign(n, 0.0);
 
-  // Physics-exact effective curvature for speed profile:
-  //   1) Envelope of smooth kappa_ and local 3m kappa_tight_ across ALL corners (captures fast S-bend peaks like T2-T3!)
-  //   2) Yaw-acceleration transient load: Iz * v^2 * |dkappa/ds| / L adds directly to rear axle lateral demand!
+  // Effective curvature including yaw-acceleration transient term
   std::vector<double> k_prof(n, 0.0);
   const long span_dk = std::max(1L, std::lround(2.5 / ds_));
   for (std::size_t i = 0; i < n; ++i) {
     const double dkap = std::abs(kappa_[Wrap(long(i) + span_dk)] - kappa_[Wrap(long(i) - span_dk)]) /
                         (2.0 * span_dk * ds_);
-    const double k_yaw_trans = (vm.Iz / (vm.m * vm.a)) * dkap;
+    const double k_yaw_trans = (veh.Iz / (veh.m * veh.a)) * dkap;
     const double k_peak = std::max(std::abs(kappa_[i]), 0.90 * std::abs(kappa_tight_[i]));
     k_prof[i] = std::max(k_peak + 0.65 * k_yaw_trans, 1e-5);
   }
 
-  const std::size_t n_ilc = ilc_snap.size();
   for (std::size_t i = 0; i < n; ++i) {
     const double k = k_prof[i];
     double v = 30.0;
-    for (int it = 0; it < 30; ++it) v = std::min(std::sqrt(AyMax(p, vm, v) / k), p.v_max);
-    // Apply per-sector lap-to-lap learned multiplier (smoothly interpolated across bins)
-    if (p.ilc_enable && n_ilc > 0) {
-      const double bf = (s_[i] / length_) * static_cast<double>(n_ilc);
-      const std::size_t b0 = static_cast<std::size_t>(bf) % n_ilc;
-      const std::size_t b1 = (b0 + 1) % n_ilc;
-      const double wb = bf - std::floor(bf);
-      // v4.4: honour a lowered ilc_max_scale immediately (live change), not only after the next lap
-      const double sc = std::min((1.0 - wb) * ilc_snap[b0] + wb * ilc_snap[b1], p.ilc_max_scale);
-      v = std::min(v * sc, p.v_max);
-    }
-    vp_out[i] = p.use_csv_speed ? std::min({v, p.v_max, std::max(v_csv_[i], 5.0)})
-                                     : std::min(v, p.v_max);
+    for (int it = 0; it < 30; ++it) v = std::min(std::sqrt(AyMax(params, veh, v) / k), params.v_max);
+    v_prof_[i] = params.use_csv_speed ? std::min({v, params.v_max, std::max(v_csv_[i], 5.0)})
+                                      : std::min(v, params.v_max);
   }
 
-  // Backward pass: separate straight-line braking (0.97) from early trail-braking transition (2 -> 8 m/s^2 -> 0.82)
+  // Backward braking pass (straight 0.97 -> trail-braking 0.82)
   for (int lap = 0; lap < 2; ++lap)
     for (long i = long(n) - 1; i >= 0; --i) {
       const std::size_t j = Wrap(i + 1);
-      const double vj = vp_out[j];
+      const double vj = v_prof_[j];
       const double ay_j = vj * vj * k_prof[j];
       const double w_trail = std::clamp((ay_j - 2.0) / 6.0, 0.0, 1.0);
-      const double brk_margin = 0.97 - 0.15 * w_trail;  // 0.97 straight -> 0.82 full trail-braking
-      const double a = brk_margin * AxBrakeTrailMax(p, vm, vj, k_prof[j]);
-      vp_out[i] = std::min(vp_out[i], std::sqrt(vj * vj + 2.0 * a * ds_));
+      const double brk_margin = 0.97 - 0.15 * w_trail;
+      const double a = brk_margin * AxBrakeTrailMax(params, veh, vj, k_prof[j]);
+      v_prof_[i] = std::min(v_prof_[i], std::sqrt(vj * vj + 2.0 * a * ds_));
     }
 
-  // Forward pass: rear-axle traction ellipse with longitudinal load transfer (2 laps)
+  // Forward traction pass
   for (int lap = 0; lap < 2; ++lap)
     for (std::size_t i = 0; i < n; ++i) {
       const std::size_t j = Wrap(long(i) + 1);
-      const double vi = vp_out[i];
+      const double vi = v_prof_[i];
       const double ay = vi * vi * k_prof[i];
-      const double r = std::min(ay / std::max(AyMax(p, vm, vi), 1e-3), 1.0);
+      const double r = std::min(ay / std::max(AyMax(params, veh, vi), 1e-3), 1.0);
       const double drv_share = std::sqrt(std::max(1.0 - r * r, 0.04));
-      const double a = std::max(AxDriveMax(p, vm, vi), 0.0) * drv_share;
-      vp_out[j] = std::min(vp_out[j], std::sqrt(vi * vi + 2.0 * a * ds_));
+      const double a = std::max(AxDriveMax(params, veh, vi), 0.0) * drv_share;
+      v_prof_[j] = std::min(v_prof_[j], std::sqrt(vi * vi + 2.0 * a * ds_));
     }
 
-  // Precompute reference longitudinal acceleration along the profile (for O(1) MPC horizon queries)
+  // Reference longitudinal acceleration along the profile
   const long span_a = std::max(1L, std::lround(3.0 / ds_));
   for (std::size_t i = 0; i < n; ++i) {
-    const double va = vp_out[Wrap(long(i) - span_a)];
-    const double vb = vp_out[Wrap(long(i) + span_a)];
-    ap_out[i] = (vb * vb - va * va) / (4.0 * span_a * ds_);
-  }
-}
-
-bool RacingController::SetIlcInit(const std::vector<double>& scale) {
-  if (scale.empty() || scale.size() != ilc_scale_.size()) return false;
-  for (double v : scale) if (!std::isfinite(v)) return false;
-  ilc_init_.resize(scale.size());
-  for (std::size_t b = 0; b < scale.size(); ++b) ilc_init_[b] = std::clamp(scale[b], 0.85, params.ilc_max_scale);
-  ilc_scale_ = ilc_init_;
-  ResetIlcLapStats();
-  BuildSpeedProfile();
-  return true;
-}
-
-void RacingController::BuildSpeedProfile() {
-  if (profile_worker_.joinable()) {
-    profile_worker_.join();
-  }
-  profile_busy_.store(false, std::memory_order_release);
-  profile_ready_.store(false, std::memory_order_release);
-  rebuild_pending_ = false;
-  ComputeProfileBuffers(params, veh, ilc_scale_, v_prof_, a_prof_);
-  ++profile_version_;
-}
-
-void RacingController::LaunchAsyncProfileRebuild() {
-  if (x_.empty()) return;
-  if (profile_busy_.load(std::memory_order_acquire)) {
-    // v4.4: a request while the worker runs is queued (was silently dropped until the next lap)
-    rebuild_pending_ = true;
-    return;
-  }
-  if (profile_worker_.joinable()) {
-    profile_worker_.join();
-  }
-  rebuild_pending_ = false;
-  // v4.4: the worker runs on snapshots of params/veh/ILC (the control thread may change params live),
-  // written here while the worker is idle and never touched again until it has finished.
-  params_snap_ = params;
-  veh_snap_ = veh;
-  if (ilc_snap_buf_.size() != ilc_scale_.size()) ilc_snap_buf_.resize(ilc_scale_.size());
-  std::copy(ilc_scale_.begin(), ilc_scale_.end(), ilc_snap_buf_.begin());
-  profile_ready_.store(false, std::memory_order_release);
-  profile_busy_.store(true, std::memory_order_release);
-  try {
-    profile_worker_ = std::thread([this]() {
-      try {
-        ComputeProfileBuffers(params_snap_, veh_snap_, ilc_snap_buf_, v_prof_next_, a_prof_next_);
-        profile_ready_.store(true, std::memory_order_release);
-      } catch (...) {
-        // keep the active profile (no std::terminate on bad_alloc)
-      }
-      profile_busy_.store(false, std::memory_order_release);
-    });
-  } catch (...) {
-    // std::thread creation failed: do not leave busy stuck at true, retry on a later cycle
-    profile_busy_.store(false, std::memory_order_release);
-    rebuild_pending_ = true;
+    const double va = v_prof_[Wrap(long(i) - span_a)];
+    const double vb = v_prof_[Wrap(long(i) + span_a)];
+    a_prof_[i] = (vb * vb - va * va) / (4.0 * span_a * ds_);
   }
 }
 
@@ -792,7 +623,6 @@ bool RacingController::ScrubInternalStates() {
       bad = true;
     }
   };
-  fix(int_lat_, 0.0);
   fix(int_lon_, 0.0);
   fix(tc_int_, 0.0);
   for (double& a : abs_int_) fix(a, 0.0);
@@ -804,7 +634,7 @@ bool RacingController::ScrubInternalStates() {
   fix(prev_rpm_, 0.0);
   fix(rpm_dot_filt_, 0.0);
   fix(rw_f_est_, veh.Rw_f);
-  fix(rw_r_est_, 0.3095);
+  fix(rw_r_est_, veh.Rw);
   fix(brake_eff_, 1.0);
   fix(last_pedal_cmd_, 0.0);
   fix(since_shift_, 1e3);
@@ -812,9 +642,7 @@ bool RacingController::ScrubInternalStates() {
 }
 
 void RacingController::RecoverFromFault() {
-  // Reset the dynamic states (not the ILC / calibrations) around the last valid steering angle.
   mpc_.ResetToSteer(last_valid_steer_);
-  int_lat_ = 0.0;
   int_lon_ = 0.0;
   tc_int_ = 0.0;
   abs_int_.fill(0.0);
@@ -855,36 +683,19 @@ Command RacingController::FinalizeCommand(Command cmd, double vx) {
   return cmd;
 }
 
-// =============================================================================================
-//                                          MAIN STEP
-// =============================================================================================
 Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   Command cmd;
-  // v4.4: no track loaded -> safe command (Wrap/Interp would divide by zero)
   if (x_.empty() || v_prof_.size() != x_.size() || a_prof_.size() != x_.size()) {
     ++fault_count_;
     diag_.fault_count = fault_count_;
     return SafeCommand();
   }
 
-  // O(1) atomic swap if async lap-to-lap speed profile rebuild completed in background
-  if (profile_ready_.exchange(false, std::memory_order_acq_rel)) {
-    v_prof_.swap(v_prof_next_);
-    a_prof_.swap(a_prof_next_);
-    ++profile_version_;
-  }
-  // Queued rebuild request (live parameter change / ILC reset while the worker was busy)
-  if (rebuild_pending_ && !profile_busy_.load(std::memory_order_acquire)) {
-    LaunchAsyncProfileRebuild();
-  }
-
-  // Detect simulation restart before SanitizeInput substitutes sticky run states
+  // Detect simulation restart
   if (std::isfinite(st_raw.t_sim) && st_raw.t_sim > 0.0 && prev_t_sim_ > 0.0 && st_raw.t_sim < prev_t_sim_ - 0.5) {
     ResetStates();
   }
 
-  // v4.4: input guard on ALL fields. Critical fields invalid -> safe command (hold steer, moderate brake);
-  // non-critical fields invalid -> substituted, so no NaN can latch into persistent states.
   VehicleState st_in;
   bool ax_bad = false, bp_bad = false;
   if (!SanitizeInput(st_raw, st_in, &ax_bad, &bp_bad)) {
@@ -926,14 +737,7 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   const double kappa_here = Interp(kappa_, s);
 
   const double beta = std::atan2(vy, std::max(vx, 3.0));
-  const double alpha_f = st.steer_angle - std::atan2(vy + veh.a * st.yaw_rate, std::max(vx, 3.0));
   const double alpha_r = -std::atan2(vy - veh.b * st.yaw_rate, std::max(vx, 3.0));
-
-  // Detect clean start/finish lap wrap for Iterative Learning Control (ILC)
-  if (prev_s_ > 0.85 * length_ && s < 0.15 * length_) {
-    UpdateIlcOnLapComplete();
-  }
-  prev_s_ = s;
   if (dt > 1e-4) {
     const double alpha_lp = dt / (0.06 + dt);
     const double beta_dot_raw = (beta - prev_beta_) / dt;
@@ -949,78 +753,55 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   prev_beta_ = beta;
   prev_rpm_ = st.engine_rpm;
 
-  // ---- 2) LATERAL CONTROL: Nonlinear RTI-MPC with Rate-Independent Smith Predictor + Slip & Track-Limit Bounds
-  double steer_ff = 0.0, steer_fb = 0.0, mpc_ms = 0.0, pred_ar_max = 0.0, override_w = 0.0;
-  int admm_iters = 0;
-  if (params.use_mpc) {
-    mpc_.cfg.steer_max       = params.steer_limit;
-    mpc_.cfg.steer_delay_s   = params.steer_delay_s;
-    mpc_.cfg.w_ey            = params.mpc_w_ey;
-    mpc_.cfg.w_course        = params.mpc_w_course;
-    mpc_.cfg.w_yaw_rate      = params.mpc_w_yaw;
-    mpc_.cfg.w_du            = params.mpc_w_du;
-    mpc_.cfg.alpha_r_limit   = params.mpc_alpha_r_limit;
-    mpc_.cfg.alpha_f_limit   = params.mpc_alpha_f_limit;
-    mpc_.cfg.border_margin   = params.mpc_border_margin;
+  // 2) Lateral control (7-state MPC)
+  mpc_.cfg.steer_max       = params.steer_limit;
+  mpc_.cfg.steer_delay_s   = params.steer_delay_s;
+  mpc_.cfg.w_ey            = params.mpc_w_ey;
+  mpc_.cfg.w_course        = params.mpc_w_course;
+  mpc_.cfg.w_yaw_rate      = params.mpc_w_yaw;
+  mpc_.cfg.w_du            = params.mpc_w_du;
+  mpc_.cfg.alpha_r_limit   = params.mpc_alpha_r_limit;
+  mpc_.cfg.alpha_f_limit   = params.mpc_alpha_f_limit;
+  mpc_.cfg.border_margin   = params.mpc_border_margin;
 
-    MpcInputState mpc_in{};
-    mpc_in.s              = s;
-    mpc_in.e_y            = e_y;
-    mpc_in.e_psi          = e_psi;
-    mpc_in.vx             = vx;
-    mpc_in.vy             = vy;
-    mpc_in.yaw_rate       = st.yaw_rate;
-    mpc_in.ax             = st.ax;
-    mpc_in.delta_meas     = st.steer_angle;
-    mpc_in.has_delta_meas = st.has_steer_angle;
+  MpcInputState mpc_in{};
+  mpc_in.s              = s;
+  mpc_in.e_y            = e_y;
+  mpc_in.e_psi          = e_psi;
+  mpc_in.vx             = vx;
+  mpc_in.vy             = vy;
+  mpc_in.yaw_rate       = st.yaw_rate;
+  mpc_in.ax             = st.ax;
+  mpc_in.delta_meas     = st.steer_angle;
+  mpc_in.has_delta_meas = st.has_steer_angle;
 
-    const MpcResult mres = mpc_.Step(mpc_in, dt, [&](double s_q, MpcHorizonPoint& hp) {
-      hp.s      = s_q;
-      hp.kappa  = Interp(kappa_, s_q);
-      hp.vx_ref = Interp(v_prof_, s_q);
-      hp.ax_ref = Interp(a_prof_, s_q);
-      const double b_l = Interp(border_left_, s_q) - params.mpc_border_margin;
-      const double b_r = Interp(border_right_, s_q) + params.mpc_border_margin;
-      if (b_l >= b_r + 0.30) {
-        hp.ey_max = b_l;
-        hp.ey_min = b_r;
-      } else {
-        const double mid = 0.5 * (b_l + b_r);
-        hp.ey_min = mid - 0.15;
-        hp.ey_max = mid + 0.15;
-      }
-    });
+  const MpcResult mres = mpc_.Step(mpc_in, dt, [&](double s_q, MpcHorizonPoint& hp) {
+    hp.s      = s_q;
+    hp.kappa  = Interp(kappa_, s_q);
+    hp.vx_ref = Interp(v_prof_, s_q);
+    hp.ax_ref = Interp(a_prof_, s_q);
+    const double b_l = Interp(border_left_, s_q) - params.mpc_border_margin;
+    const double b_r = Interp(border_right_, s_q) + params.mpc_border_margin;
+    if (b_l >= b_r + 0.30) {
+      hp.ey_max = b_l;
+      hp.ey_min = b_r;
+    } else {
+      const double mid = 0.5 * (b_l + b_r);
+      hp.ey_min = mid - 0.15;
+      hp.ey_max = mid + 0.15;
+    }
+  });
 
-    if (mres.fault) ++fault_count_;
-    cmd.steer   = std::clamp(mres.steer_cmd, -params.steer_limit, params.steer_limit);
-    steer_ff    = mres.steer_ff0;
-    steer_fb    = cmd.steer - steer_ff;
-    mpc_ms      = mres.solve_time_ms;
-    pred_ar_max = mres.pred_alpha_r_max;
-    admm_iters  = mres.admm_iters_used;
-    override_w  = mres.override_weight;
-  } else {
-    // Fallback PID path
-    const double tau = params.preview_time;
-    const double e_y_dot = vx * std::sin(e_psi) + vy * std::cos(e_psi);
-    const double e_y_p = e_y + e_y_dot * tau;
-    const double e_psi_p = e_psi + (st.yaw_rate - kappa_here * vx) * tau;
-    const double e_y_dot_p = vx * std::sin(e_psi_p) + vy * std::cos(e_psi_p);
-    const double s_p = s + vx * tau;
-    const double kappa_ff = Interp(kappa_, s_p + vx * params.ff_lead_time);
-    steer_ff = veh.L * kappa_ff + veh.k_us * vx * vx * kappa_ff;
+  if (mres.fault) ++fault_count_;
+  cmd.steer = std::clamp(mres.steer_cmd, -params.steer_limit, params.steer_limit);
+  const double steer_ff    = mres.steer_ff0;
+  const double steer_fb    = cmd.steer - steer_ff;
+  const double mpc_ms      = mres.solve_time_ms;
+  const double pred_ar_max = mres.pred_alpha_r_max;
+  const int    admm_iters  = mres.admm_iters_used;
+  const double override_w  = mres.override_weight;
 
-    const double v_blend = std::clamp((vx - 20.0) / 45.0, 0.0, 1.0);
-    const double w = params.lat_omega + v_blend * (params.lat_omega_high - params.lat_omega);
-    const double v_eff = std::max(vx, 6.0);
-    const double gain = veh.L / (v_eff * v_eff);
-    if (vx > 5.0 && dt > 0.0) int_lat_ += gain * params.lat_ki * e_y_p * dt;
-    int_lat_ = std::clamp(int_lat_, -params.lat_int_limit, params.lat_int_limit);
-    steer_fb = -gain * (w * w * e_y_p + 2.0 * params.lat_zeta * w * e_y_dot_p) - int_lat_;
-    cmd.steer = std::clamp(steer_ff + steer_fb, -params.steer_limit, params.steer_limit);
-  }
-
-  // ---- 3) ESP BACKUP: outer-front differential brake if extreme disturbance exceeds threshold
+  // 3) ESP backup (outer-front braking on high oversteer)
   double esp_bar = 0.0;
   int esp_wheel = -1;
   if (params.esp_enable && vx > 10.0) {
@@ -1037,9 +818,9 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     }
   }
 
-  // ---- 4) LONGITUDINAL: bias-free speed tracking + online rear-slip safety governor
+  // 4) Longitudinal speed tracking
   const bool reverse_hold = (vx < -0.5);
-  bool brake_saturated = false;  // v4.4.5 (LON-3): brake-side anti-windup only, see PATCH_LOG
+  bool brake_saturated = false;
 
   const double v_ref = Interp(v_prof_, s);
   const double s_ff = s + std::max(vx, 1.0) * params.lon_preview_time;
@@ -1324,8 +1105,6 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   if (dt > 0.0 && !reverse_hold) {
     const double a_hi = AxDriveMax(params, veh, vx) + 2.0;
     const double a_lo = -AxBrakeMax(params, veh, vx) - 2.0;
-    // Drive side keeps the v4.4.3 condition: inhibiting it on pedal/TC saturation cost 0.19 s/lap on the
-    // identified testbed (the bounded +2 m/s^2 exit bias is validated on track: 18 laps, 0 spins).
     const bool allow_up = (a_cmd < a_hi);
     const bool allow_down = (!brake_saturated) && (a_cmd > a_lo);
     if ((e_v >= 0.0 && allow_up) || (e_v < 0.0 && allow_down)) {
@@ -1340,28 +1119,10 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   cmd.brake_rl = brake_out[2];
   cmd.brake_rr = brake_out[3];
 
-  // Record per-bin telemetry for ILC lap-to-lap speed learning
-  double ilc_mean = 1.0;
-  if (!ilc_scale_.empty() && vx > 8.0 && std::isfinite(s) && length_ > 0.0) {
-    const std::size_t nb = ilc_scale_.size();
-    const double bin_f = std::clamp((s / length_) * static_cast<double>(nb), 0.0, static_cast<double>(nb) - 1e-9);
-    const std::size_t bi = std::min(static_cast<std::size_t>(bin_f), nb - 1);
-    ilc_visited_[bi] = 1;
-    ilc_max_ar_[bi] = std::max(ilc_max_ar_[bi], std::abs(alpha_r));
-    ilc_max_af_[bi] = std::max(ilc_max_af_[bi], std::abs(alpha_f));
-    ilc_max_ey_[bi] = std::max(ilc_max_ey_[bi], std::abs(e_y));
-    if (is_braking) ilc_max_sbf_[bi] = std::max(ilc_max_sbf_[bi], sf_live);
-    if (st.track_limit_any) ilc_offtrack_[bi] = 1;
-    double acc_sc = 0.0;
-    for (double sc : ilc_scale_) acc_sc += sc;
-    ilc_mean = acc_sc / static_cast<double>(nb);
-  }
-
   diag_ = Diagnostics{s,           e_y,      e_psi,       kappa_here,  v_ref,    a_cmd,          dt,
                       steer_ff,    steer_fb, mpc_ms,      beta,        alpha_r,  pred_ar_max,    slip_drv,
                       slip_brk_max, esp_bar, rw_f_est_,   rw_r_est_,   brake_eff_, bias_adapt_,
-                      ilc_lap_count_, ilc_mean, admm_iters, override_w, fault_count_};
-  // v4.4: final output guard (NaN/Inf -> safe command + state recovery; ranges + throttle/brake exclusivity)
+                      admm_iters, override_w, fault_count_};
   return FinalizeCommand(cmd, vx);
 }
 

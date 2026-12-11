@@ -1,6 +1,5 @@
 #pragma once
 
-// ######################### Standard Libraries ###########################
 #include <rclcpp/rclcpp.hpp>
 #include <atomic>
 #include <chrono>
@@ -9,29 +8,13 @@
 #include <string>
 #include <vector>
 
-// ############################ Local Headers #############################
 #include "control/datatypes.hpp"
 #include "control/racing_controller.hpp"
-
-// ############################### Messages ###############################
 #include "custom_msgs/msg/sim_in.hpp"
 #include "custom_msgs/msg/sim_out.hpp"
 
 namespace control {
 
-/**
- * @brief ROS 2 wrapper of RacingController.
- *
- * Subscribes to /sim_out, runs RacingController::Step() in a periodic timer at control_rate_hz,
- * and publishes /sim_in. All control logic lives in RacingController (no ROS dependency).
- *
- * v4.4 hardening:
- *  - parameters are validated (on-set callback) and copied into the controller only when they change
- *    (post-set callback -> dirty flag), not with ~70 get_parameter() calls per tick;
- *  - /sim_out staleness failsafe (no message or frozen stamp for > sim_out_timeout_s);
- *  - duplicate stamps are not re-processed (last command re-published);
- *  - NaN/Inf outputs are never published (RacingController::SafeCommand()).
- */
 class ControlNode : public rclcpp::Node {
  private:
   using SteadyClock = std::chrono::steady_clock;
@@ -61,14 +44,10 @@ class ControlNode : public rclcpp::Node {
   bool debug_log_{false};
   int log_counter_{0};
 
-  // Live parameter handling
   std::atomic<bool> params_dirty_{false};
   bool params_initialized_{false};
-  std::uint32_t logged_profile_version_{0};
-  std::uint32_t rebuild_base_version_{0};
-  bool profile_rebuild_requested_{false};
 
-  // Staleness / duplicate detection
+  // Staleness & duplicate sample tracking
   double last_stamp_seen_{-1.0};
   SteadyClock::time_point last_stamp_change_{};
   double last_stamp_processed_{-1.0};

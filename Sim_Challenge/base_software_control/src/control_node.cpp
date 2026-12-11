@@ -43,35 +43,28 @@ struct ParamRange {
   double hi;
 };
 
-// Accepted ranges for live-tunable doubles (bounds inclusive). They reject values that would make the
-// controller ill-defined (std::clamp with lo > hi is UB, negative QP weights, zero/negative rates...).
 constexpr ParamRange kParamRanges[] = {
     {"grip_scale", 0.1, 2.0},           {"brake_grip_scale", 0.1, 2.0},     {"traction_scale", 0.1, 2.0},
-    {"v_max", 1.0, 150.0},              {"ilc_step_up", 0.0, 0.2},          {"ilc_step_down", 0.0, 0.3},
-    {"ilc_max_scale", 0.85, 2.0},       {"mpc_w_ey", 0.0, 1e5},             {"mpc_w_course", 0.0, 1e5},
+    {"v_max", 1.0, 150.0},              {"mpc_w_ey", 0.0, 1e5},             {"mpc_w_course", 0.0, 1e5},
     {"mpc_w_yaw", 0.0, 1e5},            {"mpc_w_du", 0.0, 1e5},             {"mpc_alpha_r_limit", 0.005, 0.5},
     {"mpc_alpha_f_limit", 0.005, 0.6},  {"mpc_border_margin", -2.0, 5.0},   {"steer_delay_s", 0.0, 0.12},
-    {"lat_omega", 0.0, 20.0},           {"lat_omega_high", 0.0, 20.0},      {"lat_zeta", 0.0, 10.0},
-    {"lat_ki", 0.0, 10.0},              {"lat_int_limit", 0.0, 0.5},        {"steer_limit", 0.01, 1.0},
-    {"preview_time", 0.0, 1.0},         {"ff_lead_time", 0.0, 1.0},         {"esp_beta_thresh", 0.0, 1.0},
-    {"esp_yaw_thresh", 0.0, 5.0},       {"esp_gain_beta", 0.0, 5000.0},     {"esp_gain_yaw", 0.0, 5000.0},
-    {"esp_max_bar", 0.0, 300.0},        {"lon_kp", 0.0, 50.0},              {"lon_ki", 0.0, 50.0},
-    {"lon_int_limit", 0.0, 20.0},       {"lon_preview_time", 0.0, 1.0},     {"brake_bias_front", 0.0, 1.0},
-    {"brake_rear_margin", 0.0, 1.5},    {"brake_ay_preview", 0.0, 1.0},     {"abs_scale", 0.1, 2.0},
-    {"abs_slip_target", 0.01, 0.5},     {"abs_kp", 0.0, 100.0},             {"abs_ki", 0.0, 500.0},
-    {"abs_kd", 0.0, 1.0},               {"brake_front_max", 5.0, 300.0},    {"brake_rear_max", 0.0, 300.0},
-    {"tc_grip_scale", 0.1, 3.0},        {"tc_grip_corner", 0.1, 3.0},       {"beta_cut", 0.0, 1.0},
-    {"beta_cut_full", 0.0, 1.0},        {"tc_slip", 0.0, 1.0},              {"tc_kp", 0.0, 100.0},
-    {"tc_ki", 0.0, 500.0},              {"upshift_rpm", 3000.0, 8000.0},    {"downshift_margin", 0.0, 8000.0},
-    {"downshift_margin_corner", 0.0, 8000.0}, {"shift_cooldown", 0.0, 5.0}, {"shift_lookahead", 0.0, 0.5},
-    {"control_rate_hz", 10.0, 1000.0},
+    {"steer_limit", 0.01, 1.0},         {"esp_beta_thresh", 0.0, 1.0},      {"esp_yaw_thresh", 0.0, 5.0},
+    {"esp_gain_beta", 0.0, 5000.0},     {"esp_gain_yaw", 0.0, 5000.0},      {"esp_max_bar", 0.0, 300.0},
+    {"lon_kp", 0.0, 50.0},              {"lon_ki", 0.0, 50.0},              {"lon_int_limit", 0.0, 20.0},
+    {"lon_preview_time", 0.0, 1.0},     {"brake_bias_front", 0.0, 1.0},     {"brake_rear_margin", 0.0, 1.5},
+    {"brake_ay_preview", 0.0, 1.0},     {"abs_scale", 0.1, 2.0},            {"abs_slip_target", 0.01, 0.5},
+    {"abs_kp", 0.0, 100.0},             {"abs_ki", 0.0, 500.0},             {"abs_kd", 0.0, 1.0},
+    {"brake_front_max", 5.0, 300.0},    {"brake_rear_max", 0.0, 300.0},     {"tc_grip_scale", 0.1, 3.0},
+    {"tc_grip_corner", 0.1, 3.0},       {"beta_cut", 0.0, 1.0},             {"beta_cut_full", 0.0, 1.0},
+    {"tc_slip", 0.0, 1.0},              {"tc_kp", 0.0, 100.0},              {"tc_ki", 0.0, 500.0},
+    {"upshift_rpm", 3000.0, 8000.0},    {"downshift_margin", 0.0, 8000.0},  {"downshift_margin_corner", 0.0, 8000.0},
+    {"shift_cooldown", 0.0, 5.0},       {"shift_lookahead", 0.0, 0.5},      {"control_rate_hz", 10.0, 1000.0},
     {"sim_out_timeout_s", 0.02, 2.0},
 };
 
-// Read only once in the constructor: a live change would be silently ignored, so it is rejected.
 bool IsStartupOnlyParameter(const std::string &name) {
   return name == "control_rate_hz" || name == "racing_line_file" || name == "inner_track_file" ||
-         name == "outer_track_file" || name == "use_csv_speed" || name == "ilc_init_file" || name.rfind("vehicle.", 0) == 0;
+         name == "outer_track_file" || name == "use_csv_speed" || name.rfind("vehicle.", 0) == 0;
 }
 
 bool CommandIsFinite(const Command &c) {
@@ -90,14 +83,7 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
   declare_parameter<double>("traction_scale", d.traction_scale);
   declare_parameter<double>("v_max", d.v_max);
 
-  // Iterative Learning Control (ILC)
-  declare_parameter<bool>("ilc_enable", d.ilc_enable);
-  declare_parameter<double>("ilc_step_up", d.ilc_step_up);
-  declare_parameter<double>("ilc_step_down", d.ilc_step_down);
-  declare_parameter<double>("ilc_max_scale", d.ilc_max_scale);
-
-  // Nonlinear RTI-MPC parameters
-  declare_parameter<bool>("use_mpc", d.use_mpc);
+  // Lateral MPC
   declare_parameter<double>("mpc_w_ey", d.mpc_w_ey);
   declare_parameter<double>("mpc_w_course", d.mpc_w_course);
   declare_parameter<double>("mpc_w_yaw", d.mpc_w_yaw);
@@ -106,16 +92,7 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
   declare_parameter<double>("mpc_alpha_f_limit", d.mpc_alpha_f_limit);
   declare_parameter<double>("mpc_border_margin", d.mpc_border_margin);
   declare_parameter<double>("steer_delay_s", d.steer_delay_s);
-
-  // Fallback PID + steering saturation
-  declare_parameter<double>("lat_omega", d.lat_omega);
-  declare_parameter<double>("lat_omega_high", d.lat_omega_high);
-  declare_parameter<double>("lat_zeta", d.lat_zeta);
-  declare_parameter<double>("lat_ki", d.lat_ki);
-  declare_parameter<double>("lat_int_limit", d.lat_int_limit);
   declare_parameter<double>("steer_limit", d.steer_limit);
-  declare_parameter<double>("preview_time", d.preview_time);
-  declare_parameter<double>("ff_lead_time", d.ff_lead_time);
 
   // ESP backup
   declare_parameter<bool>("esp_enable", d.esp_enable);
@@ -203,6 +180,9 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
   veh.K_brake_r = declare_parameter<double>("vehicle.K_brake_r", k_brake_legacy);
   veh.k_us      = declare_parameter<double>("vehicle.k_us", veh.k_us);
   veh.Iz        = declare_parameter<double>("vehicle.Iz", veh.Iz);
+  veh.sigma_f   = declare_parameter<double>("vehicle.sigma_f", veh.sigma_f);
+  veh.sigma_r   = declare_parameter<double>("vehicle.sigma_r", veh.sigma_r);
+  veh.steer_tau = declare_parameter<double>("vehicle.steer_tau", veh.steer_tau);
   veh.Bf        = declare_parameter<double>("vehicle.Bf", veh.Bf);
   veh.Cf        = declare_parameter<double>("vehicle.Cf", veh.Cf);
   veh.df0       = declare_parameter<double>("vehicle.df0", veh.df0);
@@ -238,11 +218,14 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
         throw std::runtime_error(std::string(pv.first) + " must be finite and > 0, got " + std::to_string(pv.second));
       }
     }
-    const double non_negative[] = {veh.h, veh.CdA, veh.ClfA, veh.ClrA};
+    const double non_negative[] = {veh.h, veh.CdA, veh.ClfA, veh.ClrA, veh.sigma_f, veh.sigma_r};
     for (double nnv : non_negative) {
       if (!std::isfinite(nnv) || nnv < 0.0) {
-        throw std::runtime_error("vehicle.{cog_height,CdA,ClfA,ClrA} must be finite and >= 0");
+        throw std::runtime_error("vehicle.{cog_height,CdA,ClfA,ClrA,sigma_f,sigma_r} must be finite and >= 0");
       }
+    }
+    if (!std::isfinite(veh.steer_tau) || veh.steer_tau <= 0.0) {
+      throw std::runtime_error("vehicle.steer_tau must be finite and > 0");
     }
     if (veh.Cf < 0.85 || veh.Cr < 0.85) {
       throw std::runtime_error("vehicle.Cf and vehicle.Cr must be >= 0.85 for Pacejka stability");
@@ -268,42 +251,7 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
   ReadParameters();
   controller_.LoadTrack(x, y, v);
 
-  // v4.4.2: optional ILC start-up profile (per-bin speed multipliers learned on the best lap of a previous run,
-  // written by mpc_tuning/replay). Rejected if it was made for a different racing line (length / bin count).
-  const std::string ilc_param = declare_parameter<std::string>("ilc_init_file", "");
-  if (!ilc_param.empty()) {
-    const std::string ilc_file = ExpandHome(ilc_param);
-    std::vector<double> ilc0;
-    double ilc_len = 0.0;
-    std::string ilc_line;
-    const std::size_t slash_pos = racing_line_file.find_last_of("/\\");
-    const std::string line_name =
-        (slash_pos == std::string::npos) ? racing_line_file : racing_line_file.substr(slash_pos + 1);
-    if (!LoadIlcInitFile(ilc_file, ilc0, ilc_len, &ilc_line)) {
-      RCLCPP_WARN(get_logger(), "ILC init file '%s' not readable: starting from ILC = 1.0", ilc_file.c_str());
-    } else if (ilc_line.empty()) {
-      RCLCPP_WARN(get_logger(), "ILC init file '%s' missing '# racing_line=' metadata: ignored", ilc_file.c_str());
-    } else if (ilc_line != line_name) {
-      // v4.4.3: lines of similar length (traj_filo2 5212.6 m / traj_filo5 5212.8 m) passed the length check
-      RCLCPP_WARN(get_logger(), "ILC init file '%s' made for '%s', current racing line is '%s': ignored",
-                  ilc_file.c_str(), ilc_line.c_str(), line_name.c_str());
-    } else if (!std::isfinite(ilc_len) || std::abs(ilc_len - controller_.track_length()) > 0.5) {
-      RCLCPP_WARN(get_logger(), "ILC init file '%s' made for a %.1f m line, current line is %.1f m: ignored",
-                  ilc_file.c_str(), ilc_len, controller_.track_length());
-    } else if (!controller_.SetIlcInit(ilc0)) {
-      RCLCPP_WARN(get_logger(), "ILC init file '%s': %zu bins, controller expects %zu: ignored",
-                  ilc_file.c_str(), ilc0.size(), controller_.ilc_scale().size());
-    } else {
-      double mean = 0.0;
-      for (double sc : controller_.ilc_scale()) mean += sc;
-      mean /= static_cast<double>(controller_.ilc_scale().size());
-      RCLCPP_INFO(get_logger(), "ILC start-up profile loaded from '%s' (%zu bins, mean scale %.4f)",
-                  ilc_file.c_str(), controller_.ilc_scale().size(), mean);
-    }
-  }
-
-  // Inner/outer track borders for the exact MPC track-limit constraints (row 0 = S, row 1 = X, row 2 = Y).
-  // Not fatal (the car can still drive), but a failure is reported loudly: the track-limit bounds fall back to +-5 m.
+  // Track borders for MPC track-limit constraints (row 0 = S, row 1 = X, row 2 = Y)
   const std::string inner_file = ExpandHome(declare_parameter<std::string>(
       "inner_track_file", "$HOME/sim_challenge/trajectory_db/track_lines/inner_track_line.csv"));
   const std::string outer_file = ExpandHome(declare_parameter<std::string>(
@@ -331,10 +279,9 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
                  "track-limit protection is DEGRADED.", border_error.c_str());
   }
 
-  logged_profile_version_ = controller_.profile_version();
   RCLCPP_INFO(get_logger(),
-              "Racing line loaded: %zu pts, %.1f m | MPC=%d | profile est lap %.2f s (lat=%.2f, brk=%.2f, drv=%.2f)",
-              x.size(), controller_.track_length(), static_cast<int>(controller_.params.use_mpc),
+              "Racing line loaded: %zu pts, %.1f m | profile est lap %.2f s (lat=%.2f, brk=%.2f, drv=%.2f)",
+              x.size(), controller_.track_length(),
               EstimateProfileLapTime(), controller_.params.grip_scale, controller_.params.brake_grip_scale,
               controller_.params.traction_scale);
 
@@ -459,12 +406,6 @@ void ControlNode::ReadParameters() {
   p.traction_scale   = get_parameter("traction_scale").as_double();
   p.v_max            = get_parameter("v_max").as_double();
 
-  p.ilc_enable       = get_parameter("ilc_enable").as_bool();
-  p.ilc_step_up      = get_parameter("ilc_step_up").as_double();
-  p.ilc_step_down    = get_parameter("ilc_step_down").as_double();
-  p.ilc_max_scale    = get_parameter("ilc_max_scale").as_double();
-
-  p.use_mpc           = get_parameter("use_mpc").as_bool();
   p.mpc_w_ey          = get_parameter("mpc_w_ey").as_double();
   p.mpc_w_course      = get_parameter("mpc_w_course").as_double();
   p.mpc_w_yaw         = get_parameter("mpc_w_yaw").as_double();
@@ -473,15 +414,7 @@ void ControlNode::ReadParameters() {
   p.mpc_alpha_f_limit = get_parameter("mpc_alpha_f_limit").as_double();
   p.mpc_border_margin = get_parameter("mpc_border_margin").as_double();
   p.steer_delay_s     = get_parameter("steer_delay_s").as_double();
-
-  p.lat_omega        = get_parameter("lat_omega").as_double();
-  p.lat_omega_high   = get_parameter("lat_omega_high").as_double();
-  p.lat_zeta         = get_parameter("lat_zeta").as_double();
-  p.lat_ki           = get_parameter("lat_ki").as_double();
-  p.lat_int_limit    = get_parameter("lat_int_limit").as_double();
-  p.steer_limit      = get_parameter("steer_limit").as_double();
-  p.preview_time     = get_parameter("preview_time").as_double();
-  p.ff_lead_time     = get_parameter("ff_lead_time").as_double();
+  p.steer_limit       = get_parameter("steer_limit").as_double();
 
   p.esp_enable       = get_parameter("esp_enable").as_bool();
   p.esp_beta_thresh  = get_parameter("esp_beta_thresh").as_double();
@@ -532,15 +465,11 @@ void ControlNode::ApplyParameterChanges() {
   const ControllerParams &p = controller_.params;
   const bool profile_changed = p.grip_scale != old.grip_scale || p.brake_grip_scale != old.brake_grip_scale ||
                                p.traction_scale != old.traction_scale || p.v_max != old.v_max ||
-                               p.ilc_enable != old.ilc_enable || p.ilc_max_scale != old.ilc_max_scale ||
                                p.brake_front_max != old.brake_front_max || p.brake_rear_max != old.brake_rear_max;
   if (profile_changed) {
-    // Asynchronous rebuild on the worker thread (the synchronous one took ~14 ms > control period)
-    rebuild_base_version_ = controller_.profile_version();
-    controller_.RequestProfileRebuild();
-    profile_rebuild_requested_ = true;
-    RCLCPP_INFO(get_logger(), "Speed profile rebuild requested (lat=%.2f, brk=%.2f, drv=%.2f, v_max=%.1f)",
-                p.grip_scale, p.brake_grip_scale, p.traction_scale, p.v_max);
+    controller_.BuildSpeedProfile();
+    RCLCPP_INFO(get_logger(), "Speed profile rebuilt: est lap %.2f s (lat=%.2f, brk=%.2f, drv=%.2f)",
+                EstimateProfileLapTime(), p.grip_scale, p.brake_grip_scale, p.traction_scale);
   }
 }
 
@@ -641,12 +570,7 @@ void ControlNode::TimerLoop() {
                        msg->track_limit_rl || msg->track_limit_rr;
 
   Command cmd = controller_.Step(st, 1.0 / control_rate_hz_);
-  if (profile_rebuild_requested_ && controller_.profile_version() != rebuild_base_version_) {
-    logged_profile_version_    = controller_.profile_version();
-    profile_rebuild_requested_ = false;
-    RCLCPP_INFO(get_logger(), "Speed profile rebuilt: est lap %.2f s", EstimateProfileLapTime());
-  }
-  if (!CommandIsFinite(cmd)) {  // defence in depth: Step() already guarantees finite outputs
+  if (!CommandIsFinite(cmd)) {
     RCLCPP_ERROR_THROTTLE(get_logger(), *clock_, 1000, "Non-finite command from controller: failsafe command sent");
     cmd = controller_.SafeCommand();
   }
@@ -667,9 +591,9 @@ void ControlNode::TimerLoop() {
   }
   if (debug_log_ && (++log_counter_ % 20 == 0)) {
     RCLCPP_INFO(get_logger(),
-                "s %.0f ey %+.2f v %.1f/%.1f ar %+.3f(p %.3f) st %+.3f mpc %.2fms(%dit) ilc %.3f(L%d) rw %.4f/%.4f eff %.2f ped %.2f brk %.0f/%.0f g %d",
+                "s %.0f ey %+.2f v %.1f/%.1f ar %+.3f(p %.3f) st %+.3f mpc %.2fms(%dit) rw %.4f/%.4f eff %.2f ped %.2f brk %.0f/%.0f g %d",
                 dg.s, dg.e_y, st.vx, dg.v_ref, dg.alpha_r, dg.pred_alpha_r, cmd.steer, dg.mpc_ms,
-                dg.admm_iters, dg.ilc_mean_scale, dg.ilc_lap, dg.rw_f_est, dg.rw_r_est, dg.brake_eff,
+                dg.admm_iters, dg.rw_f_est, dg.rw_r_est, dg.brake_eff,
                 cmd.pedal, cmd.brake_fl, cmd.brake_rl, cmd.gear);
   }
 }
