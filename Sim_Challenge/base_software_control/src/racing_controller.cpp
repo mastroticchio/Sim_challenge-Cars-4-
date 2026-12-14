@@ -58,10 +58,7 @@ void TorqueRow(double rpm, double out[kNp]) {
 }
 
 }  // namespace
-
-// =============================================================================================
 //                                       ENGINE MAP
-// =============================================================================================
 double RacingController::EngineTorque(double pedal, double rpm) {
   double row[kNp];
   TorqueRow(rpm, row);
@@ -89,10 +86,7 @@ double RacingController::PedalForTorque(double T, double rpm) {
   }
   return 1.0;
 }
-
-// =============================================================================================
 //                        COUPLED TWO-AXLE PACEJKA VEHICLE LIMITS
-// =============================================================================================
 double RacingController::AyMax(const ControllerParams& p, const VehicleModel& vm, double v) {
   const double Fz0f = vm.m * vm.g * vm.b / vm.L;
   const double Fz0r = vm.m * vm.g * vm.a / vm.L;
@@ -100,11 +94,9 @@ double RacingController::AyMax(const ControllerParams& p, const VehicleModel& vm
   const double Fzr = Fz0r + 0.5 * vm.rho * vm.ClrA * v * v;
   // True telemetry-identified axle-level peak mu (includes roll load transfer sensitivity)
   const double muf = std::max(vm.df0 + vm.df1 * (Fzf - Fz0f) / Fz0f, 0.70);
-  const double mur = std::max(vm.dr0 + vm.dr1 * (Fzr - Fz0r) / Fzr, 0.70);
-  (void)mur;
-  const double mur_exact = std::max(vm.dr0 + vm.dr1 * (Fzr - Fz0r) / Fz0r, 0.70);
+  const double mur = std::max(vm.dr0 + vm.dr1 * (Fzr - Fz0r) / Fz0r, 0.70);
   const double ay_f = muf * Fzf * vm.L / (vm.b * vm.m);
-  const double ay_r = mur_exact * Fzr * vm.L / (vm.a * vm.m);
+  const double ay_r = mur * Fzr * vm.L / (vm.a * vm.m);
   return p.grip_scale * std::min(ay_f, ay_r);
 }
 
@@ -193,10 +185,7 @@ double RacingController::AxDriveMax(const ControllerParams& p, const VehicleMode
   }
   return ax_est;
 }
-
-// =============================================================================================
 //                             TRACK, BORDERS, AND SPEED PROFILE
-// =============================================================================================
 std::size_t RacingController::Wrap(long i) const {
   const long n = static_cast<long>(x_.size());
   if (n == 0) return 0;
@@ -229,9 +218,7 @@ void RacingController::ResetStates() {
   rpm_dot_filt_ = 0.0;
   brake_eff_ = 1.0;
   rw_f_est_ = veh.Rw_f;
-  rw_f_init_ = false;
   rw_r_est_ = veh.Rw;
-  rw_r_init_ = false;
   last_pedal_cmd_ = 0.0;
   last_valid_steer_ = 0.0;
   last_valid_vx_ = 0.0;
@@ -326,7 +313,6 @@ void RacingController::LoadTrack(const std::vector<double>& x, const std::vector
   mpc_.cfg.Br = veh.Br; mpc_.cfg.Cr = veh.Cr; mpc_.cfg.dr0 = veh.dr0; mpc_.cfg.dr1 = veh.dr1;
 
   rw_f_est_ = veh.Rw_f;
-  rw_f_init_ = false;
   idx_ = 0;
   ResetStates();
   BuildSpeedProfile();
@@ -417,7 +403,7 @@ void RacingController::BuildSpeedProfile() {
       const double vj = v_prof_[j];
       const double ay_j = vj * vj * k_prof[j];
       const double w_trail = std::clamp((ay_j - 2.0) / 6.0, 0.0, 1.0);
-      const double brk_margin = 0.97 - 0.15 * w_trail;
+      const double brk_margin = 0.97 - 0.12 * w_trail;
       const double a = brk_margin * AxBrakeTrailMax(params, veh, vj, k_prof[j]);
       v_prof_[i] = std::min(v_prof_[i], std::sqrt(vj * vj + 2.0 * a * ds_));
     }
@@ -477,10 +463,7 @@ void RacingController::Project(double x, double y, double& s, double& e_y, doubl
   e_y = -dx * uy + dy * ux;
   psi_ref = std::atan2(uy, ux);
 }
-
-// =============================================================================================
 //                                      SMART GEARSHIFT
-// =============================================================================================
 int RacingController::SelectGear(const VehicleState& st, double dt, bool braking, double ay_abs, double vx) {
   since_shift_ += dt;
   const int fb = std::clamp(st.gear, 1, 6);
@@ -525,10 +508,7 @@ int RacingController::SelectGear(const VehicleState& st, double dt, bool braking
   }
   return gear_cmd_;
 }
-
-// =============================================================================================
 //                                  FAULT HANDLING (v4.4)
-// =============================================================================================
 Command RacingController::SafeCommand() const {
   Command c;
   const double sl = std::isfinite(params.steer_limit) ? std::max(params.steer_limit, 0.0) : 0.0;
@@ -759,10 +739,14 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
   mpc_.cfg.w_ey            = params.mpc_w_ey;
   mpc_.cfg.w_course        = params.mpc_w_course;
   mpc_.cfg.w_yaw_rate      = params.mpc_w_yaw;
+  mpc_.cfg.w_alpha_r = params.mpc_w_alpha_r;
+  mpc_.cfg.w_u_ff = params.mpc_w_u_ff;
+  mpc_.cfg.w_d2u = params.mpc_w_d2u;
+  mpc_.cfg.p_alpha_slack = params.mpc_p_alpha_slack;
+  mpc_.cfg.p_border_slack = params.mpc_p_border_slack;
   mpc_.cfg.w_du            = params.mpc_w_du;
   mpc_.cfg.alpha_r_limit   = params.mpc_alpha_r_limit;
   mpc_.cfg.alpha_f_limit   = params.mpc_alpha_f_limit;
-  mpc_.cfg.border_margin   = params.mpc_border_margin;
 
   MpcInputState mpc_in{};
   mpc_in.s              = s;
@@ -858,7 +842,6 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
     if (st.has_front_wheels && st.wheel_fl > 10.0 && st.wheel_fr > 10.0) {
       const double rw_meas = std::clamp(vx / (0.5 * (st.wheel_fl + st.wheel_fr)),
                                         0.92 * veh.Rw_f, 1.08 * veh.Rw_f);
-      rw_f_init_ = true;
       if (dt > 0.0) {
         rw_f_est_ += (dt / (0.3 + dt)) * (rw_meas - rw_f_est_);
       }
@@ -868,7 +851,6 @@ Command RacingController::Step(const VehicleState& st_raw, double dt_hint) {
       const double rwr_meas = std::clamp(vx / (0.5 * (st.wheel_rl + st.wheel_rr)), 0.28, 0.34);
       // v4.4: rw_r_est_ starts from the verified free-rolling 0.3095 m, so the first sample is filtered too
       // (was copied raw, error up to the clamp range).
-      rw_r_init_ = true;
       if (dt > 0.0) {
         rw_r_est_ += (dt / (0.5 + dt)) * (rwr_meas - rw_r_est_);
       }

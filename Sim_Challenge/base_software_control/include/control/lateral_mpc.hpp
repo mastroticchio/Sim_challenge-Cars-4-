@@ -35,7 +35,6 @@ struct MpcConfig {
   // Soft/hard constraints
   double alpha_r_limit  = 0.100;  // [rad]
   double alpha_f_limit  = 0.120;  // [rad]
-  double border_margin  = 1.05;   // [m]
   double p_alpha_slack  = 8000.0;
   double p_border_slack = 800.0;
 
@@ -133,6 +132,7 @@ class LateralMpc {
 
   MpcResult StepWithCallback(const MpcInputState& st, double dt_ctrl, const HorizonCallback& query);
 
+  void TyreCapacity(double vx, double ax, double& Df, double& Dr) const;
   void ComputeSteadyForces(double af, double ar, double vx, double ax, double& Fyf_ss, double& Fyr_ss,
                            double& Cf_tan, double& Cr_tan) const;
   State7 IntegrateStep(const State7& x, double u, double dt, double vx, double ax, double kappa) const;

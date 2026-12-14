@@ -4,6 +4,12 @@ Registro cronologico e incrementale di tutte le patch, correzioni e migliorie ap
 
 ---
 
+## v4.6 Performance — experimental
+
+See README_INSTALL.md for changes and verification limits. No lap time measured.
+
+---
+
 ## v4.5-M1-clean — 2026-12-11 (Identificazione grey-box strutturata `idpipe`, MPC 7-stati con rilassamento gomme e semplificazione codebase)
 
 **In pista (`traj_filo5.csv`, simulatore reale Yas Marina)**:

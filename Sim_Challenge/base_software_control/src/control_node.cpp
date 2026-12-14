@@ -44,6 +44,11 @@ struct ParamRange {
 };
 
 constexpr ParamRange kParamRanges[] = {
+    {"mpc_p_border_slack", 0.0, 1e6},
+    {"mpc_p_alpha_slack", 0.0, 1e6},
+    {"mpc_w_d2u", 0.0, 1e6},
+    {"mpc_w_u_ff", 0.0, 1e6},
+    {"mpc_w_alpha_r", 0.0, 1e6},
     {"grip_scale", 0.1, 2.0},           {"brake_grip_scale", 0.1, 2.0},     {"traction_scale", 0.1, 2.0},
     {"v_max", 1.0, 150.0},              {"mpc_w_ey", 0.0, 1e5},             {"mpc_w_course", 0.0, 1e5},
     {"mpc_w_yaw", 0.0, 1e5},            {"mpc_w_du", 0.0, 1e5},             {"mpc_alpha_r_limit", 0.005, 0.5},
@@ -87,6 +92,11 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
   declare_parameter<double>("mpc_w_ey", d.mpc_w_ey);
   declare_parameter<double>("mpc_w_course", d.mpc_w_course);
   declare_parameter<double>("mpc_w_yaw", d.mpc_w_yaw);
+  declare_parameter<double>("mpc_w_alpha_r", d.mpc_w_alpha_r);
+  declare_parameter<double>("mpc_w_u_ff", d.mpc_w_u_ff);
+  declare_parameter<double>("mpc_w_d2u", d.mpc_w_d2u);
+  declare_parameter<double>("mpc_p_alpha_slack", d.mpc_p_alpha_slack);
+  declare_parameter<double>("mpc_p_border_slack", d.mpc_p_border_slack);
   declare_parameter<double>("mpc_w_du", d.mpc_w_du);
   declare_parameter<double>("mpc_alpha_r_limit", d.mpc_alpha_r_limit);
   declare_parameter<double>("mpc_alpha_f_limit", d.mpc_alpha_f_limit);
@@ -409,6 +419,11 @@ void ControlNode::ReadParameters() {
   p.mpc_w_ey          = get_parameter("mpc_w_ey").as_double();
   p.mpc_w_course      = get_parameter("mpc_w_course").as_double();
   p.mpc_w_yaw         = get_parameter("mpc_w_yaw").as_double();
+  p.mpc_w_alpha_r = get_parameter("mpc_w_alpha_r").as_double();
+  p.mpc_w_u_ff = get_parameter("mpc_w_u_ff").as_double();
+  p.mpc_w_d2u = get_parameter("mpc_w_d2u").as_double();
+  p.mpc_p_alpha_slack = get_parameter("mpc_p_alpha_slack").as_double();
+  p.mpc_p_border_slack = get_parameter("mpc_p_border_slack").as_double();
   p.mpc_w_du          = get_parameter("mpc_w_du").as_double();
   p.mpc_alpha_r_limit = get_parameter("mpc_alpha_r_limit").as_double();
   p.mpc_alpha_f_limit = get_parameter("mpc_alpha_f_limit").as_double();

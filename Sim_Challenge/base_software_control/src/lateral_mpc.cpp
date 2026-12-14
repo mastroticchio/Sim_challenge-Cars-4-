@@ -62,18 +62,23 @@ double LateralMpc::DelayedCommand(double td) const {
   return u_hist_[0];
 }
 
+void LateralMpc::TyreCapacity(double vx, double ax, double& Df, double& Dr) const {
+  const double vx_e = std::max(vx, 6.0);
+  const double Fz0f = geom.m * geom.g * geom.lr / geom.L;
+  const double Fz0r = geom.m * geom.g * geom.lf / geom.L;
+  const double Fzf = std::max(Fz0f + 0.5 * geom.rho * geom.ClfA * vx_e * vx_e - geom.m * ax * geom.h / geom.L, 200.0);
+  const double Fzr = std::max(Fz0r + 0.5 * geom.rho * geom.ClrA * vx_e * vx_e + geom.m * ax * geom.h / geom.L, 200.0);
+
+  Df = cfg.tyre_scale * Fzf * std::max(cfg.df0 + cfg.df1 * (Fzf - Fz0f) / Fz0f, 0.20);
+  Dr = cfg.tyre_scale * Fzr * std::max(cfg.dr0 + cfg.dr1 * (Fzr - Fz0r) / Fz0r, 0.20);
+
+}
+
 double LateralMpc::ComputeNonlinearSteerFF(double vx, double ax, double kappa) const {
   const double vx_e = std::max(vx, 6.0);
   const double ay = vx_e * vx_e * kappa;
-  const double Fz0f = geom.m * geom.g * geom.lr / geom.L;
-  const double Fz0r = geom.m * geom.g * geom.lf / geom.L;
-  const double Fzf = std::max(Fz0f + 0.5 * geom.rho * geom.ClfA * vx_e * vx_e - geom.m * ax * geom.h / geom.L, 400.0);
-  const double Fzr = std::max(Fz0r + 0.5 * geom.rho * geom.ClrA * vx_e * vx_e + geom.m * ax * geom.h / geom.L, 400.0);
-
-  const double muf = std::max(cfg.df0 + cfg.df1 * (Fzf - Fz0f) / Fz0f, 0.70) * cfg.tyre_scale;
-  const double mur = std::max(cfg.dr0 + cfg.dr1 * (Fzr - Fz0r) / Fz0r, 0.70) * cfg.tyre_scale;
-  const double Df = muf * Fzf;
-  const double Dr = mur * Fzr;
+  double Df, Dr;
+  TyreCapacity(vx, ax, Df, Dr);
 
   const double Fyf_req = geom.m * ay * geom.lr / geom.L;
   const double Fyr_req = geom.m * ay * geom.lf / geom.L;
@@ -89,14 +94,8 @@ double LateralMpc::ComputeNonlinearSteerFF(double vx, double ax, double kappa) c
 
 void LateralMpc::ComputeSteadyForces(double af, double ar, double vx, double ax, double& Fyf_ss, double& Fyr_ss,
                                      double& Cf_tan, double& Cr_tan) const {
-  const double vx_e = std::max(vx, 6.0);
-  const double Fz0f = geom.m * geom.g * geom.lr / geom.L;
-  const double Fz0r = geom.m * geom.g * geom.lf / geom.L;
-  const double Fzf = std::max(Fz0f + 0.5 * geom.rho * geom.ClfA * vx_e * vx_e - geom.m * ax * geom.h / geom.L, 200.0);
-  const double Fzr = std::max(Fz0r + 0.5 * geom.rho * geom.ClrA * vx_e * vx_e + geom.m * ax * geom.h / geom.L, 200.0);
-
-  const double Df = cfg.tyre_scale * Fzf * std::max(cfg.df0 + cfg.df1 * (Fzf - Fz0f) / Fz0f, 0.20);
-  const double Dr = cfg.tyre_scale * Fzr * std::max(cfg.dr0 + cfg.dr1 * (Fzr - Fz0r) / Fz0r, 0.20);
+  double Df, Dr;
+  TyreCapacity(vx, ax, Df, Dr);
 
   // Pacejka Magic Formula (clamped far past peak to avoid sign flip)
   const double af_c = std::clamp(af, -0.35, 0.35);
@@ -109,11 +108,11 @@ void LateralMpc::ComputeSteadyForces(double af, double ar, double vx, double ax,
   Fyf_ss = Df * std::sin(cfg.Cf * atan_f);
   Fyr_ss = Dr * std::sin(cfg.Cr * atan_r);
 
-  // Positive tangent stiffness floor keeps the QP Hessian convex near the tyre peak
+  // Tangent of the clamped tyre force curve.
   const double Cf_lin = Df * cfg.Cf * cfg.Bf;
   const double Cr_lin = Dr * cfg.Cr * cfg.Br;
-  Cf_tan = std::max(Cf_lin * std::cos(cfg.Cf * atan_f) / (1.0 + Baf * Baf), 0.15 * Cf_lin);
-  Cr_tan = std::max(Cr_lin * std::cos(cfg.Cr * atan_r) / (1.0 + Bar * Bar), 0.15 * Cr_lin);
+  Cf_tan = (std::abs(af) < 0.35 ? Cf_lin * std::cos(cfg.Cf * atan_f) / (1.0 + Baf * Baf) : 0.0);
+  Cr_tan = (std::abs(ar) < 0.35 ? Cr_lin * std::cos(cfg.Cr * atan_r) / (1.0 + Bar * Bar) : 0.0);
 }
 
 LateralMpc::State7 LateralMpc::IntegrateStep(const State7& x, double u, double dt, double vx, double ax,
@@ -369,6 +368,9 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
 
   // Build stabilized initial steering trajectory u_bar along the horizon
   std::array<double, N> u_bar{};
+  std::array<State7, N + 1> warm_states{};
+  warm_states[0] = x_hat;
+  const double shift = std::clamp(dt_ctrl / cfg.dt_mpc, 0.0, double(N - 1));
   {
     State7 xs = x_hat;
     double u_last = u_prev_;
@@ -380,8 +382,10 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       const double gain_k = geom.L / (vx_k * vx_k + 25.0);
       double u_stab = u_ff[k] - gain_k * (6.0 * xs[0] + 5.0 * vx_k * e_gam) - 0.35 * ar_k;
       u_stab = std::clamp(u_stab, -cfg.steer_max, cfg.steer_max);
-      const int k_prev = std::min(k + (dt_ctrl > 1e-4 ? 1 : 0), N - 1);
-      const double u_cand = 0.55 * u_plan_[k_prev] + 0.45 * u_stab;
+      const double pos = std::min(k + shift, double(N - 1));
+      const int j = static_cast<int>(pos);
+      const double warm = std::lerp(u_plan_[j], u_plan_[std::min(j + 1, N - 1)], pos - j);
+      const double u_cand = 0.55 * warm + 0.45 * u_stab;
       const double lim_k = (k == 0) ? du_max_0 : du_lim;
       u_bar[k] = std::clamp(u_cand, u_last - lim_k, u_last + lim_k);
       u_bar[k] = std::clamp(u_bar[k], -cfg.steer_max, cfg.steer_max);
@@ -391,6 +395,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       for (int s_i = 0; s_i < 4; ++s_i) {
         xs = IntegrateStep(xs, u_bar[k], sub_dt, vx_k, hpts[k].ax_ref, hpts[k].kappa);
       }
+      warm_states[k + 1] = xs;
     }
   }
 
@@ -408,22 +413,19 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
   VecM y_admm = VecM::Zero();
   bool admm_warm = false;
   if (admm_warm_valid_) {
-    const int sh = 1;
-    for (int blk : {0, 2, 3}) {
-      const int base = blk * N;
+    for (int blk = 0; blk < 4; ++blk) {
       for (int k = 0; k < N; ++k) {
-        const int src = std::min(k + sh, N - 1);
-        z_admm(base + k) = z_admm_prev_[base + src];
-        y_admm(base + k) = y_admm_prev_[base + src];
+        if (blk == 1 && k == 0) continue;
+        const int first = blk == 1 ? 1 : 0;
+        const double pos = std::clamp(k + shift, double(first), double(N - 1));
+        const int j = static_cast<int>(pos);
+        const int a = blk * N + j;
+        const int b = blk * N + std::min(j + 1, N - 1);
+        z_admm(blk * N + k) = std::lerp(z_admm_prev_[a], z_admm_prev_[b], pos - j);
+        y_admm(blk * N + k) = std::lerp(y_admm_prev_[a], y_admm_prev_[b], pos - j);
       }
     }
-    z_admm(N + 0) = z_admm_prev_[sh];
-    y_admm(N + 0) = 0.0;
-    for (int k = 1; k < N; ++k) {
-      const int src = std::min(k + sh, N - 1);
-      z_admm(N + k) = z_admm_prev_[N + src];
-      y_admm(N + k) = y_admm_prev_[N + src];
-    }
+    z_admm(N) = u_bar[0];
     admm_warm = true;
   }
   double pred_alpha_r_peak = 0.0;
@@ -434,10 +436,9 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
   const int n_rti = num_fault ? 0 : std::clamp(cfg.rti_iters, 1, 3);
   for (int rti = 0; rti < n_rti; ++rti) {
     qp_converged = false;
-    // a) Exact nonlinear rollout along u_bar (4 substeps of 10 ms per 40 ms horizon step)
-    std::array<State7, N + 1> x_bar{};
-    x_bar[0] = x_hat;
-    for (int k = 0; k < N; ++k) {
+    // a) Nonlinear rollout along u_bar (4 substeps of 10 ms per 40 ms horizon step)
+    std::array<State7, N + 1> x_bar = warm_states;
+    if (rti > 0) for (int k = 0; k < N; ++k) {
       State7 xc = x_bar[k];
       const double sub_dt = 0.25 * cfg.dt_mpc;
       for (int s_i = 0; s_i < 4; ++s_i) {
@@ -446,7 +447,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       x_bar[k + 1] = xc;
     }
 
-    // b) Analytical 7x7 Jacobians & unconditionally stable 4-substep Crank-Nicolson discretization
+    // b) Analytical 7x7 Jacobians & 4-substep Crank-Nicolson discretization
     std::array<Mat7, N> Ak{};
     std::array<Vec7, N> Bk{};
     const Mat7 I7 = Mat7::Identity();
@@ -485,7 +486,8 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       Ac(0, 1) = vx_k * cos_e - vy * sin_e;
       Ac(0, 2) = cos_e;
       // State 1: epsi_dot
-      Ac(1, 0) = -kap * kap * metric * metric * vs_proj;
+      Ac(1, 0) = (1.0 - kap * ey > 0.50 && 1.0 - kap * ey < 1.50)
+                     ? -kap * kap * metric * metric * vs_proj : 0.0;
       Ac(1, 1) = kap * metric * (vx_k * sin_e + vy * cos_e);
       Ac(1, 2) = kap * metric * sin_e;
       Ac(1, 3) = 1.0;
@@ -548,7 +550,6 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
     VecM lb = VecM::Zero();
     VecM ub = VecM::Zero();
 
-    pred_alpha_r_peak = 0.0;
 
     for (int k = 1; k <= N; ++k) {
       const double term_scale = (k == N) ? 3.0 : 1.0;
@@ -583,10 +584,6 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
       // 4. Rear slip angle: alpha_r = -atan2(vy - lr*r, vx)
       const double vr_lat = xb[2] - geom.lr * xb[3];
       const double ar_bar = -std::atan2(vr_lat, vx_k);
-      // Track near-term (next 0.32s = 8 steps) predicted rear slip peak for proactive longitudinal governor
-      if (k <= 8) {
-        pred_alpha_r_peak = std::max(pred_alpha_r_peak, std::abs(ar_bar));
-      }
       const double dr_den = vx_k * vx_k + vr_lat * vr_lat;
       const RowVecN row_ar =
           (-vx_k / dr_den) * Gk.row(2) + (geom.lr * vx_k / dr_den) * Gk.row(3);
@@ -738,7 +735,9 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
     double u_rt_prev = u_prev_;
     for (int k = 0; k < N; ++k) {
       const double lim = (k == 0) ? du_max_0 : du_max_k;
-      double uk = std::clamp(u_sol(k), -cfg.steer_max, cfg.steer_max);
+      const double lo = std::max(lb(k), u_rt_prev - lim);
+      const double hi = std::min(ub(k), u_rt_prev + lim);
+      double uk = lo <= hi ? std::clamp(u_sol(k), lo, hi) : u_bar[k];
       uk = std::clamp(uk, u_rt_prev - lim, u_rt_prev + lim);
       u_bar[k] = std::clamp(uk, -cfg.steer_max, cfg.steer_max);
       u_rt_prev = u_bar[k];
@@ -767,6 +766,17 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
     }
   }
 
+  u_bar[0] = u_cmd;
+  State7 xp = x_hat;
+  for (int k = 0; k < std::min(8, N); ++k) {
+    if (k > 0) u_bar[k] = std::clamp(u_bar[k], u_bar[k-1] - du_max_k, u_bar[k-1] + du_max_k);
+    for (int j = 0; j < 4; ++j) {
+      xp = IntegrateStep(xp, u_bar[k], 0.25 * cfg.dt_mpc, hpts[k].vx_ref, hpts[k].ax_ref, hpts[k].kappa);
+      if (!AllFinite(xp.data(), 7)) return fault_result(true);
+      pred_alpha_r_peak = std::max(pred_alpha_r_peak, std::abs(std::atan2(xp[2] - geom.lr * xp[3], hpts[k].vx_ref)));
+    }
+  }
+
   // Warm start sanity: non-finite -> fault; diverging dual (infeasible/ill-scaled QP) -> cold start next time
   double y_inf = 0.0;
   bool zy_finite = true;
@@ -785,7 +795,7 @@ MpcResult LateralMpc::StepWithCallback(const MpcInputState& st, double dt_ctrl_i
     push_delay_hist(u_cmd, dt_ctrl);
     u_plan_ = u_bar;
     u_prev_ = u_cmd;
-    if (w_em > 0.05 || y_inf > 1e6) {
+    if (w_em > 0.05 || y_inf > 1e6 || !qp_converged) {
       admm_warm_valid_ = false;
     } else {
       for (int i = 0; i < M; ++i) {

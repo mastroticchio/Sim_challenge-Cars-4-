@@ -12,7 +12,7 @@ namespace control {
 
 struct ControllerParams {
   // Speed profile
-  double grip_scale       = 0.900;
+  double grip_scale       = 0.950;
   double brake_grip_scale = 0.928;
   double traction_scale   = 0.98;
   double v_max            = 88.0;
@@ -21,6 +21,11 @@ struct ControllerParams {
   double mpc_w_ey          = 5.0;
   double mpc_w_course      = 14.0;
   double mpc_w_yaw         = 10.0;
+  double mpc_w_alpha_r = 12.0;
+  double mpc_w_u_ff = 1.5;
+  double mpc_w_d2u = 10.0;
+  double mpc_p_alpha_slack = 8000.0;
+  double mpc_p_border_slack = 800.0;
   double mpc_w_du          = 25.0;
   double mpc_alpha_r_limit = 0.100;
   double mpc_alpha_f_limit = 0.120;
@@ -187,9 +192,7 @@ class RacingController {
   double ay_filt_ = 0.0;
   double prev_rpm_ = 0.0, rpm_dot_filt_ = 0.0;
   double rw_f_est_ = 0.3102;
-  bool rw_f_init_ = false;
   double rw_r_est_ = 0.3060;
-  bool rw_r_init_ = false;
   double last_pedal_cmd_ = 0.0;
   double brake_eff_ = 1.0;
   double since_shift_ = 1e3;

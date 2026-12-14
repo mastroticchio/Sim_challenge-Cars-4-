@@ -1,0 +1,48 @@
+/polimove:
+  base_software_control:
+    ros__parameters:
+      # Racing line (3 rows: X, Y, V) and track borders (3 rows: S, X, Y)
+      racing_line_file: "$HOME/sim_challenge/traj_db/traj_filo5.csv"
+      inner_track_file: "$HOME/sim_challenge/trajectory_db/track_lines/inner_track_line.csv"
+      outer_track_file: "$HOME/sim_challenge/trajectory_db/track_lines/outer_track_line.csv"
+      use_csv_speed: true
+
+      control_rate_hz: 100.0
+
+      # Vehicle model (Yas Marina, identified from open-loop campaign)
+      vehicle:
+        mass: 720.0                 # [kg]
+        lf: 1.760                   # [m]
+        lr: 1.355                   # [m]
+        h_cog: 0.358                # [m]
+        track_f: 1.6059             # [m]
+        track_r: 1.5105             # [m]
+        Iz: 772.5                   # [kg m^2]
+        sigma_f: 0.470              # [m] front tyre relaxation length
+        sigma_r: 0.385              # [m] rear tyre relaxation length
+        steer_tau: 0.016            # [s] steering actuator time constant
+        CdA: 1.194                  # [m^2]
+        ClfA: 2.038                 # [m^2]
+        ClrA: 1.736                 # [m^2]
+        wheel_radius: 0.3060        # [m] rear
+        wheel_radius_front: 0.3102  # [m] front
+        engine_brake_torque: -30.0  # [Nm]
+        K_brake: 1.45e-4            # [Nm/Pa]
+        K_brake_f: 1.51e-4          # [Nm/Pa]
+        K_brake_r: 1.38e-4          # [Nm/Pa]
+        gear_ratios: [8.6894, 6.4416, 4.9733, 4.0048, 3.355, 2.9188]
+        # Axle Pacejka parameters
+        Bf: 15.488
+        Cf: 1.6751
+        df0: 1.5749
+        df1: -0.3929
+        Br: 13.881
+        Cr: 1.5495
+        dr0: 1.6203
+        dr1: -0.2347
+        # Longitudinal braking envelope
+        mu0_f: 1.80
+        mu1_f: -0.10
+        mu0_r: 1.66
+        mu1_r: -0.11
+        k_us: -0.000508

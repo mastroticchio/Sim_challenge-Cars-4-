@@ -21,7 +21,6 @@ ament_auto_find_build_dependencies()
 find_package(rclcpp      REQUIRED)
 find_package(custom_msgs REQUIRED)
 find_package(Eigen3      REQUIRED)
-find_package(Threads     REQUIRED)   # std::thread (async speed-profile worker)
 
 set(PACKAGE_LIB base_software_control)
 
@@ -32,7 +31,6 @@ ament_auto_add_library(${PACKAGE_LIB} SHARED
   src/lateral_mpc.cpp
 )
 target_include_directories(${PACKAGE_LIB} SYSTEM PUBLIC ${EIGEN3_INCLUDE_DIRS})
-target_link_libraries(${PACKAGE_LIB} Threads::Threads)
 
 # Executable used by the launch file: links the library above (no second compilation of the sources).
 # ament_auto_add_executable links the package libraries automatically and is installed by ament_auto_package.
