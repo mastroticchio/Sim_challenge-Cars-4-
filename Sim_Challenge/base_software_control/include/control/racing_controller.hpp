@@ -12,7 +12,7 @@ namespace control {
 
 struct ControllerParams {
   // Speed profile
-  double grip_scale       = 0.950;
+  double grip_scale       = 0.900;
   double brake_grip_scale = 0.928;
   double traction_scale   = 0.98;
   double v_max            = 88.0;

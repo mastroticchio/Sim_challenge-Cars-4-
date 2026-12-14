@@ -403,7 +403,7 @@ void RacingController::BuildSpeedProfile() {
       const double vj = v_prof_[j];
       const double ay_j = vj * vj * k_prof[j];
       const double w_trail = std::clamp((ay_j - 2.0) / 6.0, 0.0, 1.0);
-      const double brk_margin = 0.97 - 0.12 * w_trail;
+      const double brk_margin = 0.97 - 0.15 * w_trail;
       const double a = brk_margin * AxBrakeTrailMax(params, veh, vj, k_prof[j]);
       v_prof_[i] = std::min(v_prof_[i], std::sqrt(vj * vj + 2.0 * a * ds_));
     }

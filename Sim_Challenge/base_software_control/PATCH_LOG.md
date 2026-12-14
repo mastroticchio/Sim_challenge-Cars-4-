@@ -4,9 +4,12 @@ Registro cronologico e incrementale di tutte le patch, correzioni e migliorie ap
 
 ---
 
-## v4.6 Performance — experimental
+## v4.6 — 2026-12-14 (Integrazione bug-fix/pulizie v4.6 con salvaguardie di sicurezza)
 
-See README_INSTALL.md for changes and verification limits. No lap time measured.
+- **Adottate tutte le migliorie di codice da `fe26d27`**: warm-start frazionario primal/dual (`std::lerp`, `shift = dt_ctrl / dt_mpc`), riuso di `warm_states` a `rti == 0`, reset duale ADMM se `!qp_converged`, ricalcolo `pred_alpha_r_peak` dopo `u_cmd`, proiezione sequenziale dei bound QP su `u_bar`, `TyreCapacity(...)` condivisa tra FF e rollout, derivata metrica Frenet `Ac(1,0)` saturata, rimozione `Threads::Threads` e variabili morte, esposizione dei 5 pesi MPC aggiuntivi live, aggiunta `tests/mpc_smoke.cpp`.
+- **Salvaguardie mantenute rispetto al commit grezzo `fe26d27`**:
+  - Floor `>= 0.0` su `Cf_tan` / `Cr_tan` in `lateral_mpc.cpp` (tangente piatta post-picco: evita autovalori instabili nell'LTV oltre il picco gomma).
+  - Mantenuto `grip_scale: 0.900` e `brk_margin` trail-braking `0.82` di default per conservare margine di sicurezza contro variazioni di attrito/meteo in gara.
 
 ---
 

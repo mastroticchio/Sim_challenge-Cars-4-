@@ -2,7 +2,7 @@
   base_software_control:
     ros__parameters:
       # Speed profile
-      grip_scale: 0.950             # lateral grip scale on identified tyres
+      grip_scale: 0.900             # lateral grip scale on identified tyres (10% model margin)
       brake_grip_scale: 0.928       # braking grip scale
       traction_scale: 0.98          # rear traction scale
       v_max: 88.0                   # [m/s]

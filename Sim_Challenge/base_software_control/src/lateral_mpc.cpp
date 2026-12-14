@@ -108,11 +108,11 @@ void LateralMpc::ComputeSteadyForces(double af, double ar, double vx, double ax,
   Fyf_ss = Df * std::sin(cfg.Cf * atan_f);
   Fyr_ss = Dr * std::sin(cfg.Cr * atan_r);
 
-  // Tangent of the clamped tyre force curve.
+  // Non-negative tangent of the clamped tyre force curve (flat post-peak avoids unstable LTV blow-up).
   const double Cf_lin = Df * cfg.Cf * cfg.Bf;
   const double Cr_lin = Dr * cfg.Cr * cfg.Br;
-  Cf_tan = (std::abs(af) < 0.35 ? Cf_lin * std::cos(cfg.Cf * atan_f) / (1.0 + Baf * Baf) : 0.0);
-  Cr_tan = (std::abs(ar) < 0.35 ? Cr_lin * std::cos(cfg.Cr * atan_r) / (1.0 + Bar * Bar) : 0.0);
+  Cf_tan = (std::abs(af) < 0.35) ? std::max(Cf_lin * std::cos(cfg.Cf * atan_f) / (1.0 + Baf * Baf), 0.0) : 0.0;
+  Cr_tan = (std::abs(ar) < 0.35) ? std::max(Cr_lin * std::cos(cfg.Cr * atan_r) / (1.0 + Bar * Bar), 0.0) : 0.0;
 }
 
 LateralMpc::State7 LateralMpc::IntegrateStep(const State7& x, double u, double dt, double vx, double ax,
